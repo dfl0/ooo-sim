@@ -1,0 +1,17 @@
+CC = cc
+CFLAGS = -std=c11 -g -Wall -Wextra -Wpedantic
+
+OBJECTS = main.o cpu_driver.o cpu.o
+
+.PHONY: all clean
+all: cpu_sim
+
+cpu_sim: $(OBJECTS)
+	$(CC) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS)
+
+%.o: %.c cpu.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -f $(OBJECTS) cpu_sim
+	rm -rf cpu_sim.dSYM
