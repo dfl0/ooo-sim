@@ -162,6 +162,11 @@ set_opcode_str(const char *opcode_str)
         return OPCODE_NOP;
     }
 
+    if (strcmp(opcode_str, "RET") == 0)
+    {
+        return OPCODE_RET;
+    }
+
     fprintf(stderr, "CPU_Error: Unknown opcode: %s\n", opcode_str);
     exit(EXIT_FAILURE);
 }
@@ -252,6 +257,9 @@ create_instruction(Instruction *ins, char *buffer)
     const char *format = "RRR";
     switch (ins->opcode)
     {
+        case OPCODE_RET:
+            format = "R";
+            break;
         case OPCODE_MOVC:
         case OPCODE_CML:
         case OPCODE_JUMP:
@@ -291,6 +299,11 @@ create_instruction(Instruction *ins, char *buffer)
 
     switch (ins->opcode)
     {
+        case OPCODE_RET:
+        {
+            ins->rs1 = get_num_from_string(tokens[0]);
+            break;
+        }
         case OPCODE_ADD:
         case OPCODE_SUB:
         case OPCODE_MUL:

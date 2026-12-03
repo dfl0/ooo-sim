@@ -37,6 +37,7 @@ _Static_assert(CHAR_BIT == 8 && sizeof(int) == 4
 #define OPCODE_JUMP 0x14
 #define OPCODE_JALR 0x15
 #define OPCODE_NOP 0x16
+#define OPCODE_RET 0x17
 
 typedef struct Instruction
 {
