@@ -28,6 +28,7 @@ cpu_reset(CPU *cpu)
 {
     cpu->current = (CPUState){ .pc = 4000, .next_instruction_id = 1 };
     cpu->next = cpu->current;
+    cpu->last_events = (FrontendEvents){0};
 }
 
 void

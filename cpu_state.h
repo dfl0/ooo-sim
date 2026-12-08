@@ -26,6 +26,15 @@ typedef struct CPUState
     FrontendLatch dispatch;
 } CPUState;
 
+// display history, not scheduling or forwarding state
+typedef struct FrontendEvents
+{
+    uint64_t fetched_id;
+    uint64_t decoded_id;
+    const char *dispatch_stall;
+    bool stopped_fetch;
+} FrontendEvents;
+
 struct CPU
 {
     // loaded once and not copied with the per-cycle state
@@ -33,6 +42,7 @@ struct CPU
     int code_memory_size;
     CPUState current;
     CPUState next;
+    FrontendEvents last_events;
 };
 
 #endif

@@ -30,6 +30,12 @@ cpu_execute(CPU *cpu)
     (void)cpu;
 }
 
+const char *
+cpu_dispatch_block_reason(const CPU *cpu)
+{
+    return cpu->current.dispatch.occupied ? "dispatch not implemented" : NULL;
+}
+
 static int
 cpu_dispatch(CPU *cpu)
 {
@@ -130,9 +136,35 @@ cpu_step(CPU *cpu)
         }
         cpu_update_operand_readiness(cpu);
     }
+    // record completed transitions only; failed steps retain the last cycle's events
+    cpu->last_events = (FrontendEvents){0};
+    cpu->last_events.dispatch_stall = cpu_dispatch_block_reason(cpu);
+    if (cpu->current.decode.occupied && cpu->next.dispatch.occupied
+        && cpu->next.dispatch.id == cpu->current.decode.id)
+    {
+        cpu->last_events.decoded_id = cpu->current.decode.id;
+    }
+    if (cpu->next.next_instruction_id != cpu->current.next_instruction_id)
+    {
+        cpu->last_events.fetched_id = cpu->next.decode.id;
+    }
+    cpu->last_events.stopped_fetch = !cpu->current.fetch_stopped
+                                  && cpu->next.fetch_stopped;
     cpu->next.clock = cpu->current.clock + 1;
     cpu->current = cpu->next;
     return cpu->current.halted ? 1 : 0;
+}
+
+static int
+step_with_trace(CPU *cpu, int trace_enabled)
+{
+    int previous_clock = cpu->current.clock;
+    int result = cpu_step(cpu);
+    if (trace_enabled && cpu->current.clock != previous_clock)
+    {
+        cpu_pipeline(cpu);
+    }
+    return result;
 }
 
 static int
@@ -154,9 +186,11 @@ void
 cpu_run(CPU *cpu)
 {
     char line[256];
+    int trace_enabled = 0;
 
     puts("Commands: Initialize, SetMem <file>, ShowMem <address>,");
     puts("Simulate <cycles>, Single_step (or Enter), Display, q/Q");
+    puts("Pipeline, Trace on/off (initially off)");
 
     for (;;)
     {
@@ -181,7 +215,7 @@ cpu_run(CPU *cpu)
         int count = sscanf(line, "%31s %127s %1s", command, argument, extra);
         if (count <= 0)
         {
-            cpu_step(cpu);
+            step_with_trace(cpu, trace_enabled);
         }
         else if (count == 1 && (strcmp(command, "q") == 0 || strcmp(command, "Q") == 0))
         {
@@ -195,9 +229,25 @@ cpu_run(CPU *cpu)
         {
             cpu_display(cpu);
         }
+        else if (count == 1 && strcmp(command, "Pipeline") == 0)
+        {
+            cpu_pipeline(cpu);
+        }
+        else if (count == 2 && strcmp(command, "Trace") == 0)
+        {
+            if (strcmp(argument, "on") == 0 || strcmp(argument, "off") == 0)
+            {
+                trace_enabled = strcmp(argument, "on") == 0;
+                printf("Trace %s.\n", trace_enabled ? "on" : "off");
+            }
+            else
+            {
+                puts("Use Trace on or Trace off.");
+            }
+        }
         else if (count == 1 && strcmp(command, "Single_step") == 0)
         {
-            cpu_step(cpu);
+            step_with_trace(cpu, trace_enabled);
         }
         else if (count == 2 && strcmp(command, "SetMem") == 0)
         {
@@ -223,7 +273,7 @@ cpu_run(CPU *cpu)
             }
             for (int i = 0; i < cycles; ++i)
             {
-                if (cpu_step(cpu) != 0)
+                if (step_with_trace(cpu, trace_enabled) != 0)
                 {
                     break;
                 }
