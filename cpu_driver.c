@@ -9,25 +9,89 @@
 static void
 cpu_commit(CPU *cpu)
 {
-    (void)cpu;
+    const CPUState *current = &cpu->current;
+    CPUState *next = &cpu->next;
+    if (!current->rob_count || !current->rob[current->rob_head].complete)
+    {
+        return;
+    }
+    const ROBEntry *entry = &current->rob[current->rob_head];
+    if (entry->has_destination)
+    {
+        int rd = entry->instruction.rd;
+        RegisterMapping old = current->back_map[rd];
+        if (old.valid)
+        {
+            next->uprf[old.physical].value_valid = false;
+            next->value_free.entries[next->value_free.tail] = old.physical;
+            next->value_free.tail = (next->value_free.tail + 1) % UPRF_SIZE;
+            next->value_free.count++;
+        }
+        next->back_map[rd] = (RegisterMapping){
+            .valid = true, .physical = entry->physical_destination
+        };
+    }
+    next->halted = entry->instruction.opcode == OPCODE_HALT;
+    next->rob[current->rob_head] = (ROBEntry){0};
+    next->rob_head = (next->rob_head + 1) % ROB_SIZE;
+    next->rob_count--;
+    next->retired++;
 }
 
 static void
 cpu_deliver_results(CPU *cpu)
 {
-    (void)cpu;
+    const PendingResult *result = &cpu->current.int_result;
+    if (!result->valid)
+    {
+        return;
+    }
+    cpu->next.uprf[result->physical_destination] = (PhysicalRegister){
+        .value = result->value, .value_valid = true
+    };
+    cpu->next.rob[result->rob_index].complete = true;
 }
 
 static void
 cpu_select_and_issue(CPU *cpu)
 {
-    (void)cpu;
+    int oldest = -1;
+    for (int i = 0; i < INT_RS_SIZE; ++i)
+    {
+        const IntRSEntry *entry = &cpu->current.int_rs[i];
+        if (entry->occupied && entry->ready
+            && (oldest < 0 || entry->id < cpu->current.int_rs[oldest].id))
+        {
+            oldest = i;
+        }
+    }
+    if (oldest < 0)
+    {
+        return;
+    }
+    const IntRSEntry *entry = &cpu->current.int_rs[oldest];
+    cpu->next.int_fu = (IntFUStage){
+        .occupied = true, .id = entry->id, .literal = entry->literal,
+        .physical_destination = entry->physical_destination,
+        .rob_index = entry->rob_index
+    };
+    cpu->next.int_rs[oldest] = (IntRSEntry){0};
 }
 
 static void
 cpu_execute(CPU *cpu)
 {
-    (void)cpu;
+    const IntFUStage *stage = &cpu->current.int_fu;
+    if (!stage->occupied)
+    {
+        return;
+    }
+    // MOVC produces its literal; data arrives one cycle after the tag announcement
+    cpu->next.int_result = (PendingResult){
+        .valid = true, .id = stage->id, .value = stage->literal,
+        .physical_destination = stage->physical_destination,
+        .rob_index = stage->rob_index
+    };
 }
 
 static int
@@ -201,6 +265,9 @@ cpu_step(CPU *cpu)
         return -1;
     }
     cpu->next = cpu->current;
+    // consume old latches without erasing replacements produced this cycle
+    cpu->next.int_fu = (IntFUStage){0};
+    cpu->next.int_result = (PendingResult){0};
     cpu_commit(cpu);
     if (!cpu->next.halted)
     {
@@ -222,6 +289,21 @@ cpu_step(CPU *cpu)
     }
     // record completed transitions only; failed steps retain the last cycle's events
     cpu->last_events = (FrontendEvents){0};
+    if (cpu->next.retired != cpu->current.retired)
+    {
+        cpu->last_events.committed_id = cpu->current.rob[cpu->current.rob_head].id;
+    }
+    if (!cpu->next.halted)
+    {
+        cpu->last_events.issued_id = cpu->next.int_fu.occupied ? cpu->next.int_fu.id : 0;
+        cpu->last_events.executed_id = cpu->current.int_fu.occupied ? cpu->current.int_fu.id : 0;
+        if (cpu->current.int_result.valid)
+        {
+            cpu->last_events.written_id = cpu->current.int_result.id;
+            cpu->last_events.written_physical = cpu->current.int_result.physical_destination;
+            cpu->last_events.written_value = cpu->current.int_result.value;
+        }
+    }
     if (cpu->next.rob_tail != cpu->current.rob_tail)
     {
         const ROBEntry *entry = &cpu->next.rob[cpu->current.rob_tail];

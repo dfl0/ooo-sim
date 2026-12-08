@@ -2,7 +2,7 @@ CC = cc
 CFLAGS = -std=c11 -g -Wall -Wextra -Wpedantic
 
 OBJECTS = main.o cpu_driver.o cpu.o cpu_view.o file_parser.o
-TESTS = tests/test_dispatch
+TESTS = tests/test_dispatch tests/test_execution
 
 .PHONY: all clean test
 all: cpu_sim
@@ -21,6 +21,7 @@ tests/test_%: tests/test_%.c cpu.o cpu_driver.o cpu_view.o file_parser.o cpu_sta
 
 test: $(TESTS)
 	./tests/test_dispatch tests/programs/movc_rewrite.asm
+	./tests/test_execution tests/programs/movc_rewrite.asm
 
 clean:
 	rm -f $(OBJECTS) cpu_sim $(TESTS)

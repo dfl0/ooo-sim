@@ -62,7 +62,7 @@ display_latch(const char *name, const FrontendLatch *latch)
 void
 cpu_display(const CPU *cpu)
 {
-    printf("Dispatch only: cycle=%d next PC=%d fetch stopped=%d halted=%d\n",
+    printf("MOVC/HALT: cycle=%d next PC=%d fetch stopped=%d halted=%d\n",
            cpu->current.clock, cpu->current.pc,
            cpu->current.fetch_stopped, cpu->current.halted);
     display_latch("Decode input", &cpu->current.decode);
@@ -83,7 +83,16 @@ cpu_display(const CPU *cpu)
                    cpu->current.front_map[i].physical);
         }
     }
-    puts("Issue, execution, writeback, and commit are not implemented.");
+    for (int i = 0; i < REG_FILE_SIZE; ++i)
+    {
+        if (cpu->current.back_map[i].valid)
+        {
+            int physical = cpu->current.back_map[i].physical;
+            printf("Committed: R%d -> P%d = %d\n", i, physical,
+                   cpu->current.uprf[physical].value);
+        }
+    }
+    puts("Only MOVC/HALT execute; memory and other opcodes are unimplemented.");
 }
 
 void

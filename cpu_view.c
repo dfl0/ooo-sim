@@ -107,6 +107,28 @@ cpu_pipeline(const CPU *cpu)
 
     printf("events: ");
     int printed = 0;
+    if (events->committed_id)
+    {
+        printf("#%" PRIu64 " commits", events->committed_id);
+        printed = 1;
+    }
+    if (events->written_id)
+    {
+        printf("%s#%" PRIu64 " writes back (P%d=%d)", printed ? ", " : "",
+               events->written_id, events->written_physical, events->written_value);
+        printed = 1;
+    }
+    if (events->issued_id)
+    {
+        printf("%s#%" PRIu64 " issues", printed ? ", " : "", events->issued_id);
+        printed = 1;
+    }
+    if (events->executed_id)
+    {
+        printf("%s#%" PRIu64 " executes (tag P%d)", printed ? ", " : "",
+               events->executed_id, state->int_result.physical_destination);
+        printed = 1;
+    }
     if (events->dispatched_id)
     {
         printf("%s#%" PRIu64 " dispatches", printed ? ", " : "", events->dispatched_id);
@@ -147,7 +169,7 @@ cpu_pipeline(const CPU *cpu)
     {
         printf("dispatch blocked: %s\n", block_reason);
     }
-    printf("commit: n/a | halted: %s\n\n", state->halted ? "yes" : "no");
+    printf("retired: %" PRIu64 " | halted: %s\n\n", state->retired, state->halted ? "yes" : "no");
 
     if (state->halted || state->fetch_stopped)
     {
@@ -175,7 +197,28 @@ cpu_pipeline(const CPU *cpu)
     }
     char rs_summary[32];
     snprintf(rs_summary, sizeof(rs_summary), "%d/%d R:%d", occupied, INT_RS_SIZE, ready);
-    print_path("INT", rs_summary, "FU [n/a  ] ", "n/a");
+    char fu[32], stages[48], tag[32], data[32], bus[80];
+    if (state->int_fu.occupied)
+    {
+        snprintf(fu, sizeof(fu), "#%" PRIu64, state->int_fu.id);
+    }
+    else
+    {
+        snprintf(fu, sizeof(fu), "-");
+    }
+    snprintf(stages, sizeof(stages), "FU [%-5.5s] ", fu);
+    snprintf(tag, sizeof(tag), "-");
+    snprintf(data, sizeof(data), "-");
+    if (events->executed_id)
+    {
+        snprintf(tag, sizeof(tag), "#%" PRIu64, events->executed_id);
+    }
+    if (events->written_id)
+    {
+        snprintf(data, sizeof(data), "#%" PRIu64, events->written_id);
+    }
+    snprintf(bus, sizeof(bus), "T:%s D:%s", tag, data);
+    print_path("INT", rs_summary, stages, bus);
     print_path("MUL", "n/a", "M1 [n/a  ] > M2 [n/a  ] ", "n/a");
     print_path("MEM", "n/a", "AGU[n/a  ] > LSQ[n/a  ] > MEM[n/a  ] ", "n/a");
     print_path("BR",  "n/a", "FU [n/a  ] ", "n/a");
@@ -211,6 +254,14 @@ cpu_pipeline(const CPU *cpu)
             snprintf(destination, sizeof(destination), "-");
         }
         const char *status = entry->complete ? "done" : "waiting";
+        if (state->int_fu.occupied && state->int_fu.id == entry->id)
+        {
+            status = "issued";
+        }
+        if (state->int_result.valid && state->int_result.id == entry->id)
+        {
+            status = "data pending";
+        }
         printf("     %-7s %-5d %-24s %-21s %-12s%s\n", id, entry->pc,
                instruction, destination, status,
                i == 0 ? " <- head" : "");
@@ -228,5 +279,5 @@ cpu_pipeline(const CPU *cpu)
     print_instruction(&state->decode);
     puts("\nBoxes: next-cycle occupants; events/BUS: traffic during the completed cycle.");
     puts("BUS T=tag, D=data; RS R=ready, W=waiting; -=empty; n/a=unimplemented.");
-    puts("D/R1 decodes only; MOVC/HALT dispatch works; issue through commit is unimplemented.");
+    puts("D/R1 decodes only; MOVC/HALT execute and retire; other opcodes are unimplemented.");
 }

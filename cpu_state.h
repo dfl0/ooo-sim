@@ -58,6 +58,24 @@ typedef struct IntRSEntry
     bool ready;
 } IntRSEntry;
 
+typedef struct IntFUStage
+{
+    bool occupied;
+    uint64_t id;
+    int literal;
+    int physical_destination;
+    int rob_index;
+} IntFUStage;
+
+typedef struct PendingResult
+{
+    bool valid;
+    uint64_t id;
+    int value;
+    int physical_destination;
+    int rob_index;
+} PendingResult;
+
 typedef struct CPUState
 {
     int pc;
@@ -76,11 +94,20 @@ typedef struct CPUState
     int rob_tail;
     int rob_count;
     IntRSEntry int_rs[INT_RS_SIZE];
+    IntFUStage int_fu;
+    PendingResult int_result;
+    uint64_t retired;
 } CPUState;
 
 // display history, not scheduling or forwarding state
 typedef struct FrontendEvents
 {
+    uint64_t committed_id;
+    uint64_t issued_id;
+    uint64_t executed_id;
+    uint64_t written_id;
+    int written_physical;
+    int written_value;
     uint64_t fetched_id;
     uint64_t decoded_id;
     uint64_t dispatched_id;
