@@ -4,9 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "cpu.h"
-
-// signatures are placeholders until current/next state and buses are defined
+#include "cpu_state.h"
 
 static void
 cpu_commit(CPU *cpu)
@@ -32,22 +30,66 @@ cpu_execute(CPU *cpu)
     (void)cpu;
 }
 
-static void
+static int
 cpu_dispatch(CPU *cpu)
 {
-    (void)cpu;
+    if (cpu->current.dispatch.occupied)
+    {
+        fprintf(stderr, "Dispatch is not implemented; state is unchanged.\n");
+        return -1;
+    }
+    return 0;
 }
 
 static void
 cpu_decode(CPU *cpu)
 {
-    (void)cpu;
+    if (!cpu->current.decode.occupied || cpu->next.dispatch.occupied)
+    {
+        return;
+    }
+    // parsing already decoded operands; renaming/resource checks are not implemented
+    cpu->next.dispatch = cpu->current.decode;
+    cpu->next.decode.occupied = false;
+    if (cpu->current.decode.instruction.opcode == OPCODE_HALT)
+    {
+        cpu->next.fetch_stopped = true;
+    }
 }
 
-static void
+static int
 cpu_fetch(CPU *cpu)
 {
-    (void)cpu;
+    if (cpu->next.fetch_stopped || cpu->next.decode.occupied)
+    {
+        return 0;
+    }
+    int pc = cpu->current.pc;
+    if (pc < 4000 || pc % 4 != 0 || pc > INT_MAX - 4)
+    {
+        fprintf(stderr, "Invalid instruction address: %d\n", pc);
+        return -1;
+    }
+    int index = (pc - 4000) / 4;
+    // reaching the end of the file is not equivalent to committing HALT
+    if (index == cpu->code_memory_size)
+    {
+        return 0;
+    }
+    if (index > cpu->code_memory_size)
+    {
+        fprintf(stderr, "Instruction address outside loaded program: %d\n", pc);
+        return -1;
+    }
+    cpu->next.decode = (FrontendLatch){
+        .occupied = true,
+        .id = cpu->current.next_instruction_id,
+        .pc = pc,
+        .instruction = cpu->code_memory[index]
+    };
+    cpu->next.pc = pc + 4;
+    cpu->next.next_instruction_id++;
+    return 0;
 }
 
 static void
@@ -59,19 +101,38 @@ cpu_update_operand_readiness(CPU *cpu)
 int
 cpu_step(CPU *cpu)
 {
-    // TODO: check halt status and prepare current/next state and cycle events
+    if (cpu->current.halted)
+    {
+        return 1;
+    }
+    if (cpu->current.clock == INT_MAX)
+    {
+        fprintf(stderr, "Cycle counter limit reached.\n");
+        return -1;
+    }
+    cpu->next = cpu->current;
     cpu_commit(cpu);
-    cpu_deliver_results(cpu);
-    cpu_select_and_issue(cpu);
-    cpu_execute(cpu);
-    cpu_dispatch(cpu);
-    cpu_decode(cpu);
-    cpu_fetch(cpu);
-    cpu_update_operand_readiness(cpu);
-    // TODO: make next state current and count this completed cycle once
-
-    fprintf(stderr, "Simulation stepping is not implemented.\n");
-    return -1;
+    if (!cpu->next.halted)
+    {
+        cpu_deliver_results(cpu);
+        cpu_select_and_issue(cpu);
+        cpu_execute(cpu);
+        if (cpu_dispatch(cpu) != 0)
+        {
+            cpu->next = cpu->current;
+            return -1;
+        }
+        cpu_decode(cpu);
+        if (cpu_fetch(cpu) != 0)
+        {
+            cpu->next = cpu->current;
+            return -1;
+        }
+        cpu_update_operand_readiness(cpu);
+    }
+    cpu->next.clock = cpu->current.clock + 1;
+    cpu->current = cpu->next;
+    return cpu->current.halted ? 1 : 0;
 }
 
 static int
