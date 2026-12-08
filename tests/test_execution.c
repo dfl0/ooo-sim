@@ -3,6 +3,17 @@
 
 #include "cpu_state.h"
 
+static Uop
+latch(uint64_t id, int pc, Instruction instruction)
+{
+    Uop uop = uop_empty();
+    uop.valid = true;
+    uop.id = id;
+    uop.pc = pc;
+    uop.instruction = instruction;
+    return uop;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -21,12 +32,12 @@ main(int argc, char **argv)
         if (cycle == 5)
         {
             assert(!cpu->current.uprf[0].value_valid);
-            assert(!cpu->current.rob[0].complete);
-            assert(cpu->current.int_result.valid && cpu->current.int_result.value == 3);
+            assert(!cpu->current.rob.entry[0].complete);
+            assert(cpu->current.bus[BUS_INT].valid && cpu->current.bus[BUS_INT].value == 3);
         }
         if (cycle == 6)
         {
-            assert(cpu->current.rob[0].complete);
+            assert(cpu->current.rob.entry[0].complete);
             assert(cpu->current.uprf[0].value_valid && cpu->current.uprf[0].value == 3);
             assert(!cpu->current.back_map[1].valid);
         }
@@ -34,16 +45,16 @@ main(int argc, char **argv)
         {
             assert(cpu->current.back_map[1].physical == 0);
             assert(cpu->current.front_map[1].physical == 1);
-            assert(cpu->current.value_free.count == 126);
+            assert(cpu->current.uprf_free.count == 126);
         }
     }
     assert(cpu->current.halted && cpu->current.retired == 3);
-    assert(cpu->current.rob_count == 0);
+    assert(cpu->current.rob.count == 0);
     assert(cpu->current.back_map[1].physical == 1);
     assert(cpu->current.uprf[1].value_valid && cpu->current.uprf[1].value == 5);
     assert(!cpu->current.uprf[0].value_valid);
-    assert(cpu->current.value_free.count == 127);
-    assert(cpu->current.value_free.entries[0] == 0 && cpu->current.value_free.tail == 1);
+    assert(cpu->current.uprf_free.count == 127);
+    assert(cpu->current.uprf_free.entries[0] == 0 && cpu->current.uprf_free.tail == 1);
     CPUState stopped = cpu->current;
     assert(cpu_step(cpu) == 1);
     assert(memcmp(&stopped, &cpu->current, sizeof(stopped)) == 0);
@@ -51,47 +62,66 @@ main(int argc, char **argv)
     // a full RS cannot reuse the slot being issued in the same cycle
     cpu_reset(cpu);
     cpu->current.fetch_stopped = true;
-    cpu->current.dispatch = (FrontendLatch){
-        .occupied = true, .id = 5, .instruction = cpu->code_memory[0]
-    };
+    cpu->current.dispatch = latch(5, CODE_BASE, cpu->code_memory[0]);
     for (int i = 0; i < INT_RS_SIZE; ++i)
     {
-        cpu->current.int_rs[i] = (IntRSEntry){
-            .occupied = true, .ready = true, .id = 4 - i,
-            .opcode = OPCODE_MOVC, .rob_index = i
-        };
+        cpu->current.rs[FU_INT][i] = latch(4 - i, CODE_BASE, cpu->code_memory[0]);
+        cpu->current.rs[FU_INT][i].rob_index = i;
     }
     assert(cpu_step(cpu) == 0);
     assert(cpu->last_events.issued_id == 1);
-    assert(cpu->current.dispatch.occupied && !cpu->current.int_rs[3].occupied);
+    assert(cpu->current.dispatch.valid && !cpu->current.rs[FU_INT][3].valid);
     assert(strcmp(cpu->last_events.dispatch_stall, "Int RS full") == 0);
     assert(cpu_step(cpu) == 0);
     assert(cpu->last_events.issued_id == 2 && cpu->last_events.dispatched_id == 5);
-    assert(cpu->current.int_rs[3].id == 5);
+    assert(cpu->current.rs[FU_INT][3].id == 5);
 
     // a physical register released at commit is allocatable only next cycle
     cpu_reset(cpu);
     cpu->current.fetch_stopped = true;
-    cpu->current.value_free.count = 0;
-    cpu->current.rob_count = 1;
-    cpu->current.rob_tail = 1;
-    cpu->current.rob[0] = (ROBEntry){
-        .id = 1, .instruction = cpu->code_memory[0],
-        .complete = true, .has_destination = true, .physical_destination = 1
+    cpu->current.uprf_free.count = 0;
+    cpu->current.rob.count = 1;
+    cpu->current.rob.tail = 1;
+    cpu->current.rob.entry[0] = (ROBEntry){
+        .valid = true, .id = 1, .instruction = cpu->code_memory[0],
+        .complete = true, .arch_dest = 1, .dest_phys = 1, .dest_cc = NONE,
+        .lsq_index = NONE, .checkpoint = NONE
     };
     cpu->current.back_map[1] = (RegisterMapping){ .valid = true, .physical = 0 };
     cpu->current.uprf[1] = (PhysicalRegister){ .value = 3, .value_valid = true };
-    cpu->current.dispatch = (FrontendLatch){
-        .occupied = true, .id = 2, .instruction = cpu->code_memory[1]
-    };
+    cpu->current.dispatch = latch(2, CODE_BASE, cpu->code_memory[1]);
     assert(cpu_step(cpu) == 0);
-    assert(cpu->current.value_free.count == 1 && cpu->current.dispatch.occupied);
+    assert(cpu->current.uprf_free.count == 1 && cpu->current.dispatch.valid);
     assert(strcmp(cpu->last_events.dispatch_stall, "no free value register") == 0);
     assert(cpu_step(cpu) == 0);
     assert(cpu->last_events.dispatched_id == 2 && cpu->last_events.physical_destination == 0);
+    // committing a flag-setting instruction frees the previous CC register
     cpu_reset(cpu);
-    assert(!cpu->current.int_fu.occupied && !cpu->current.int_result.valid);
+    cpu->current.fetch_stopped = true;
+    int old_cc = freelist_alloc(&cpu->current.ucprf_free);
+    int new_cc = freelist_alloc(&cpu->current.ucprf_free);
+    cpu->current.back_map[RAT_CC] = (RegisterMapping){ .valid = true, .physical = old_cc };
+    cpu->current.ucprf[old_cc] = (CCRegister){ .flags = FLAG_Z, .valid = true };
+    cpu->current.ucprf[new_cc] = (CCRegister){ .flags = FLAG_P, .valid = true };
+    cpu->current.rob.count = 1;
+    cpu->current.rob.tail = 1;
+    cpu->current.rob.entry[0] = (ROBEntry){
+        .valid = true, .id = 1, .instruction = cpu->code_memory[0], .complete = true,
+        .arch_dest = NONE, .dest_phys = NONE, .dest_cc = new_cc,
+        .lsq_index = NONE, .checkpoint = NONE
+    };
+    assert(cpu_step(cpu) == 0);
+    assert(cpu->current.back_map[RAT_CC].valid);
+    assert(cpu->current.back_map[RAT_CC].physical == new_cc);
+    assert(!cpu->current.ucprf[old_cc].valid && cpu->current.ucprf[new_cc].valid);
+    assert(cpu->current.ucprf_free.count == UCPRF_SIZE - 1);
+    assert(cpu->current.ucprf_free.entries[0] == old_cc);
+
+    cpu->current.memory[5] = 42;
+    cpu_reset(cpu);
+    assert(!cpu->current.fu_int.valid && !cpu->current.bus[BUS_INT].valid);
     assert(cpu->current.retired == 0 && !cpu->current.halted);
+    assert(cpu->current.memory[5] == 42); // Initialize keeps data memory
     cpu_stop(cpu);
     return 0;
 }

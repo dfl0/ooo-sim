@@ -6,8 +6,86 @@
 
 #include "cpu.h"
 #include "instruction.h"
+#include "isa.h"
 
-enum { UPRF_SIZE = 128, ROB_SIZE = 64, INT_RS_SIZE = 4 };
+enum {
+    RAT_CC = REG_FILE_SIZE, // RAT index of the CC register
+    RAT_SIZE = REG_FILE_SIZE + 1,
+
+    UPRF_SIZE = 128,
+    UCPRF_SIZE = 8,
+    ROB_SIZE = 64,
+    LSQ_SIZE = 8,
+    BIS_SIZE = 4,
+    BTB_SIZE = 4,
+    RAS_SIZE = 4,
+    CHECKPOINT_SIZE = ROB_SIZE,
+
+    INT_RS_SIZE = 4,
+    MUL_RS_SIZE = 2,
+    LSU_RS_SIZE = 6,
+    BR_RS_SIZE = 4,
+    RS_MAX_SIZE = 6,
+
+    MUL_STAGES = 2,
+    MEM_LATENCY = 3, // includes the LSQ dequeue cycle
+
+    CODE_BASE = 4000,
+    DATA_MEMORY_SIZE = 1000,
+};
+
+#define NONE (-1)
+
+static inline int
+rs_capacity(FuKind fu)
+{
+    switch (fu)
+    {
+        case FU_INT:
+            return INT_RS_SIZE;
+        case FU_MUL:
+            return MUL_RS_SIZE;
+        case FU_LSU:
+            return LSU_RS_SIZE;
+        default:
+            return BR_RS_SIZE;
+    }
+}
+
+enum { FLAG_Z = 0x1, FLAG_N = 0x2, FLAG_P = 0x4 };
+
+typedef struct Src
+{
+    int arch;
+    int phys; // NONE: never written since reset, reads 0
+    bool ready;
+    int value;
+} Src;
+
+typedef struct Uop
+{
+    bool valid;
+    uint64_t id;
+    int pc;
+    Instruction instruction;
+
+    Src src[3];
+    Src cc_src;
+    int dest_phys;
+    int dest_cc;
+
+    int rob_index;
+    int lsq_index;
+    int checkpoint;
+
+    bool pred_taken;
+    int pred_next_pc;
+    bool btb_hit;
+
+    int result;
+    uint8_t flags;
+    int mem_addr;
+} Uop;
 
 typedef struct PhysicalRegister
 {
@@ -15,88 +93,173 @@ typedef struct PhysicalRegister
     bool value_valid;
 } PhysicalRegister;
 
+typedef struct CCRegister
+{
+    uint8_t flags;
+    bool valid;
+} CCRegister;
+
+typedef struct FreeList
+{
+    int entries[UPRF_SIZE];
+    int size;
+    int head;
+    int tail;
+    int count;
+} FreeList;
+
 typedef struct RegisterMapping
 {
     bool valid;
     int physical;
 } RegisterMapping;
 
-typedef struct ValueFreeList
-{
-    int entries[UPRF_SIZE];
-    int head;
-    int tail;
-    int count;
-} ValueFreeList;
-
-typedef struct FrontendLatch
-{
-    bool occupied;
-    uint64_t id;
-    int pc;
-    Instruction instruction;
-} FrontendLatch;
-
 typedef struct ROBEntry
-{
-    uint64_t id;
-    int pc;
-    Instruction instruction;
-    bool has_destination;
-    int physical_destination;
-    bool complete;
-} ROBEntry;
-
-typedef struct IntRSEntry
-{
-    bool occupied;
-    uint64_t id;
-    int opcode;
-    int literal;
-    int physical_destination;
-    int rob_index;
-    bool ready;
-} IntRSEntry;
-
-typedef struct IntFUStage
-{
-    bool occupied;
-    uint64_t id;
-    int literal;
-    int physical_destination;
-    int rob_index;
-} IntFUStage;
-
-typedef struct PendingResult
 {
     bool valid;
     uint64_t id;
-    int value;
-    int physical_destination;
+    int pc;
+    Instruction instruction;
+    int arch_dest;
+    int dest_phys;
+    int dest_cc;
+    int lsq_index;
+    int checkpoint;
+    bool complete;
+    int exception;
+} ROBEntry;
+
+typedef struct Rob
+{
+    ROBEntry entry[ROB_SIZE];
+    int head;
+    int tail;
+    int count;
+} Rob;
+
+typedef enum LsqState { LSQ_WAIT_ADDR, LSQ_READY, LSQ_IN_MEMORY, LSQ_DONE } LsqState;
+
+typedef struct LsqEntry
+{
+    bool valid;
+    uint64_t id;
+    bool is_load;
     int rob_index;
-} PendingResult;
+    bool addr_valid;
+    int addr;
+    Src data;
+    int dest_phys;
+    LsqState state;
+    int cycles_left;
+} LsqEntry;
+
+typedef struct Lsq
+{
+    LsqEntry entry[LSQ_SIZE];
+    int head;
+    int tail;
+    int count;
+} Lsq;
+
+typedef enum BusKind { BUS_INT, BUS_MUL, BUS_BR, BUS_MEM, NUM_BUSES } BusKind;
+
+typedef struct Bus
+{
+    bool valid;
+    uint64_t id;
+    int rob_index;
+    int dest_phys;
+    int dest_cc;
+    int value;
+    uint8_t flags;
+} Bus;
+
+typedef struct BtbEntry
+{
+    bool valid;
+    int pc;
+    int target;
+    int counter; // 0..3, >= 2 predicts taken
+    uint64_t last_use;
+} BtbEntry;
+
+typedef struct Ras
+{
+    int addr[RAS_SIZE];
+    int tos;
+    int count;
+} Ras;
+
+typedef struct BisEntry
+{
+    bool valid;
+    int rob_index;
+    int checkpoint;
+} BisEntry;
+
+typedef struct Bis
+{
+    BisEntry entry[BIS_SIZE];
+    int head;
+    int tail;
+    int count;
+} Bis;
+
+typedef struct Checkpoint
+{
+    bool valid;
+    uint64_t owner_id;
+    RegisterMapping front_map[RAT_SIZE];
+    RegisterMapping back_map[RAT_SIZE]; // not restored on rollback
+    int uprf_free_head, uprf_free_count;
+    int ucprf_free_head, ucprf_free_count;
+    int bis_tail, bis_count;
+    Ras ras;
+} Checkpoint;
+
+typedef struct Redirect
+{
+    bool valid;
+    int target_pc;
+    uint64_t flush_after_id;
+    int checkpoint;
+    int push_ras;
+} Redirect;
 
 typedef struct CPUState
 {
-    int pc;
     int clock;
     uint64_t next_instruction_id;
-    bool fetch_stopped;
-    bool halted;
-    FrontendLatch decode;
-    FrontendLatch dispatch;
-    PhysicalRegister uprf[UPRF_SIZE];
-    RegisterMapping front_map[REG_FILE_SIZE];
-    RegisterMapping back_map[REG_FILE_SIZE];
-    ValueFreeList value_free;
-    ROBEntry rob[ROB_SIZE];
-    int rob_head;
-    int rob_tail;
-    int rob_count;
-    IntRSEntry int_rs[INT_RS_SIZE];
-    IntFUStage int_fu;
-    PendingResult int_result;
     uint64_t retired;
+    bool halted;
+
+    int pc;
+    bool fetch_stopped;
+    Uop decode;
+    Uop dispatch;
+    BtbEntry btb[BTB_SIZE];
+    Ras ras;
+    Bis bis;
+    Checkpoint checkpoint[CHECKPOINT_SIZE];
+    Redirect redirect;
+
+    RegisterMapping front_map[RAT_SIZE];
+    RegisterMapping back_map[RAT_SIZE];
+    PhysicalRegister uprf[UPRF_SIZE];
+    CCRegister ucprf[UCPRF_SIZE];
+    FreeList uprf_free;
+    FreeList ucprf_free;
+
+    Uop rs[NUM_FUS][RS_MAX_SIZE];
+    Uop fu_int;
+    Uop fu_mul[MUL_STAGES];
+    Uop fu_lsu;
+    Uop fu_br;
+    Bus bus[NUM_BUSES];
+    Rob rob;
+    Lsq lsq;
+
+    int memory[DATA_MEMORY_SIZE];
 } CPUState;
 
 // display history, not scheduling or forwarding state
@@ -127,5 +290,75 @@ struct CPU
     CPUState next;
     FrontendEvents last_events;
 };
+
+static inline void
+freelist_init(FreeList *list, int size)
+{
+    *list = (FreeList){ .size = size, .count = size };
+    for (int i = 0; i < size; ++i)
+    {
+        list->entries[i] = i;
+    }
+}
+
+static inline int
+freelist_alloc(FreeList *list)
+{
+    if (list->count == 0)
+    {
+        return NONE;
+    }
+    int reg = list->entries[list->head];
+    list->head = (list->head + 1) % list->size;
+    list->count--;
+    return reg;
+}
+
+static inline void
+freelist_free(FreeList *list, int reg)
+{
+    list->entries[list->tail] = reg;
+    list->tail = (list->tail + 1) % list->size;
+    list->count++;
+}
+
+static inline int
+rs_count(const CPUState *state, FuKind fu)
+{
+    int count = 0;
+    for (int i = 0; i < rs_capacity(fu); ++i)
+    {
+        count += state->rs[fu][i].valid;
+    }
+    return count;
+}
+
+static inline bool
+uop_ready(const Uop *uop)
+{
+    for (int i = 0; i < 3; ++i)
+    {
+        if (uop->src[i].arch != NONE && !uop->src[i].ready)
+        {
+            return false;
+        }
+    }
+    return uop->cc_src.arch == NONE || uop->cc_src.ready;
+}
+
+static inline Uop
+uop_empty(void)
+{
+    Uop uop = {0};
+    for (int i = 0; i < 3; ++i)
+    {
+        uop.src[i] = (Src){ .arch = NONE, .phys = NONE };
+    }
+    uop.cc_src = (Src){ .arch = NONE, .phys = NONE };
+    uop.dest_phys = uop.dest_cc = NONE;
+    uop.rob_index = uop.lsq_index = uop.checkpoint = NONE;
+    uop.pred_next_pc = NONE;
+    return uop;
+}
 
 #endif

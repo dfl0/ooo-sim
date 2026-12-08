@@ -6,100 +6,140 @@
 
 #include "cpu_state.h"
 
+
+static void
+commit_mapping(CPUState *next, const CPUState *current, int arch, int phys)
+{
+    RegisterMapping old = current->back_map[arch];
+    if (old.valid)
+    {
+        if (arch == RAT_CC)
+        {
+            next->ucprf[old.physical].valid = false;
+            freelist_free(&next->ucprf_free, old.physical);
+        }
+        else
+        {
+            next->uprf[old.physical].value_valid = false;
+            freelist_free(&next->uprf_free, old.physical);
+        }
+    }
+    next->back_map[arch] = (RegisterMapping){ .valid = true, .physical = phys };
+}
+
 static void
 cpu_commit(CPU *cpu)
 {
     const CPUState *current = &cpu->current;
     CPUState *next = &cpu->next;
-    if (!current->rob_count || !current->rob[current->rob_head].complete)
+    const ROBEntry *entry = &current->rob.entry[current->rob.head];
+    if (!current->rob.count || !entry->complete)
     {
         return;
     }
-    const ROBEntry *entry = &current->rob[current->rob_head];
-    if (entry->has_destination)
+    if (entry->arch_dest != NONE)
     {
-        int rd = entry->instruction.rd;
-        RegisterMapping old = current->back_map[rd];
-        if (old.valid)
-        {
-            next->uprf[old.physical].value_valid = false;
-            next->value_free.entries[next->value_free.tail] = old.physical;
-            next->value_free.tail = (next->value_free.tail + 1) % UPRF_SIZE;
-            next->value_free.count++;
-        }
-        next->back_map[rd] = (RegisterMapping){
-            .valid = true, .physical = entry->physical_destination
-        };
+        commit_mapping(next, current, entry->arch_dest, entry->dest_phys);
+    }
+    if (entry->dest_cc != NONE)
+    {
+        commit_mapping(next, current, RAT_CC, entry->dest_cc);
     }
     next->halted = entry->instruction.opcode == OPCODE_HALT;
-    next->rob[current->rob_head] = (ROBEntry){0};
-    next->rob_head = (next->rob_head + 1) % ROB_SIZE;
-    next->rob_count--;
+    next->rob.entry[current->rob.head] = (ROBEntry){0};
+    next->rob.head = (next->rob.head + 1) % ROB_SIZE;
+    next->rob.count--;
     next->retired++;
 }
 
 static void
 cpu_deliver_results(CPU *cpu)
 {
-    const PendingResult *result = &cpu->current.int_result;
-    if (!result->valid)
+    for (int b = 0; b < NUM_BUSES; ++b)
     {
-        return;
+        const Bus *bus = &cpu->current.bus[b];
+        if (!bus->valid)
+        {
+            continue;
+        }
+        if (bus->dest_phys != NONE)
+        {
+            cpu->next.uprf[bus->dest_phys] = (PhysicalRegister){
+                .value = bus->value, .value_valid = true
+            };
+        }
+        if (bus->dest_cc != NONE)
+        {
+            cpu->next.ucprf[bus->dest_cc] = (CCRegister){
+                .flags = bus->flags, .valid = true
+            };
+        }
+        cpu->next.rob.entry[bus->rob_index].complete = true;
     }
-    cpu->next.uprf[result->physical_destination] = (PhysicalRegister){
-        .value = result->value, .value_valid = true
-    };
-    cpu->next.rob[result->rob_index].complete = true;
+}
+
+static Uop *
+fu_input(CPUState *state, FuKind fu)
+{
+    switch (fu)
+    {
+        case FU_INT:
+            return &state->fu_int;
+        case FU_MUL:
+            return &state->fu_mul[0];
+        case FU_LSU:
+            return &state->fu_lsu;
+        default:
+            return &state->fu_br;
+    }
 }
 
 static void
 cpu_select_and_issue(CPU *cpu)
 {
-    int oldest = -1;
-    for (int i = 0; i < INT_RS_SIZE; ++i)
+    for (int fu = 0; fu < NUM_FUS; ++fu)
     {
-        const IntRSEntry *entry = &cpu->current.int_rs[i];
-        if (entry->occupied && entry->ready
-            && (oldest < 0 || entry->id < cpu->current.int_rs[oldest].id))
+        const Uop *rs = cpu->current.rs[fu];
+        int oldest = -1;
+        for (int i = 0; i < rs_capacity(fu); ++i)
         {
-            oldest = i;
+            if (rs[i].valid && uop_ready(&rs[i])
+                && (oldest < 0 || rs[i].id < rs[oldest].id))
+            {
+                oldest = i;
+            }
         }
+        if (oldest < 0)
+        {
+            continue;
+        }
+        *fu_input(&cpu->next, fu) = rs[oldest];
+        cpu->next.rs[fu][oldest].valid = false;
     }
-    if (oldest < 0)
-    {
-        return;
-    }
-    const IntRSEntry *entry = &cpu->current.int_rs[oldest];
-    cpu->next.int_fu = (IntFUStage){
-        .occupied = true, .id = entry->id, .literal = entry->literal,
-        .physical_destination = entry->physical_destination,
-        .rob_index = entry->rob_index
-    };
-    cpu->next.int_rs[oldest] = (IntRSEntry){0};
 }
 
 static void
 cpu_execute(CPU *cpu)
 {
-    const IntFUStage *stage = &cpu->current.int_fu;
-    if (!stage->occupied)
+    const Uop *uop = &cpu->current.fu_int;
+    if (!uop->valid)
     {
         return;
     }
     // MOVC produces its literal; data arrives one cycle after the tag announcement
-    cpu->next.int_result = (PendingResult){
-        .valid = true, .id = stage->id, .value = stage->literal,
-        .physical_destination = stage->physical_destination,
-        .rob_index = stage->rob_index
+    cpu->next.bus[BUS_INT] = (Bus){
+        .valid = true, .id = uop->id, .rob_index = uop->rob_index,
+        .dest_phys = uop->dest_phys, .dest_cc = uop->dest_cc,
+        .value = uop->instruction.imm
     };
 }
 
 static int
-free_int_rs_slot(const CPUState *state)
+free_rs_slot(const CPUState *state, FuKind fu)
 {
-    for (int i = 0; i < INT_RS_SIZE; ++i)
+    for (int i = 0; i < rs_capacity(fu); ++i)
     {
-        if (!state->int_rs[i].occupied)
+        if (!state->rs[fu][i].valid)
         {
             return i;
         }
@@ -107,11 +147,15 @@ free_int_rs_slot(const CPUState *state)
     return -1;
 }
 
+static const char *const RS_FULL[NUM_FUS] = {
+    "Int RS full", "MUL RS full", "LD/ST RS full", "Branch RS full"
+};
+
 const char *
 cpu_dispatch_block_reason(const CPU *cpu)
 {
     const CPUState *state = &cpu->current;
-    if (!state->dispatch.occupied)
+    if (!state->dispatch.valid)
     {
         return NULL;
     }
@@ -120,20 +164,22 @@ cpu_dispatch_block_reason(const CPU *cpu)
     {
         return "unsupported opcode";
     }
-    if (state->rob_count == ROB_SIZE)
+    if (state->rob.count == ROB_SIZE)
     {
         return "ROB full";
     }
-    if (opcode == OPCODE_MOVC)
+    int fu = isa_fu(opcode);
+    if (fu != FU_NONE && free_rs_slot(state, fu) < 0)
     {
-        if (free_int_rs_slot(state) < 0)
-        {
-            return "Int RS full";
-        }
-        if (state->value_free.count == 0)
-        {
-            return "no free value register";
-        }
+        return RS_FULL[fu];
+    }
+    if (isa_has_dest(opcode) && state->uprf_free.count == 0)
+    {
+        return "no free value register";
+    }
+    if (isa_sets_cc(opcode) && state->ucprf_free.count == 0)
+    {
+        return "no free CC register";
     }
     return NULL;
 }
@@ -141,8 +187,8 @@ cpu_dispatch_block_reason(const CPU *cpu)
 static int
 cpu_dispatch(CPU *cpu)
 {
-    const FrontendLatch *input = &cpu->current.dispatch;
-    if (!input->occupied)
+    const Uop *input = &cpu->current.dispatch;
+    if (!input->valid)
     {
         return 0;
     }
@@ -159,52 +205,50 @@ cpu_dispatch(CPU *cpu)
     }
 
     CPUState *next = &cpu->next;
-    int rob_index = next->rob_tail;
+    int fu = isa_fu(opcode);
+    Uop uop = *input;
+    uop.rob_index = next->rob.tail;
     ROBEntry entry = {
-        .id = input->id,
-        .pc = input->pc,
-        .instruction = input->instruction,
-        .complete = opcode == OPCODE_HALT
+        .valid = true,
+        .id = uop.id,
+        .pc = uop.pc,
+        .instruction = uop.instruction,
+        .arch_dest = NONE, .dest_phys = NONE, .dest_cc = NONE,
+        .lsq_index = NONE, .checkpoint = NONE,
+        .complete = fu == FU_NONE // HALT needs no FU
     };
-    if (opcode == OPCODE_MOVC)
+    if (isa_has_dest(opcode))
     {
-        int physical = next->value_free.entries[next->value_free.head];
-        next->value_free.head = (next->value_free.head + 1) % UPRF_SIZE;
-        next->value_free.count--;
-        next->uprf[physical].value_valid = false;
-        next->front_map[input->instruction.rd] = (RegisterMapping){
-            .valid = true, .physical = physical
+        uop.dest_phys = freelist_alloc(&next->uprf_free);
+        next->uprf[uop.dest_phys].value_valid = false;
+        next->front_map[uop.instruction.rd] = (RegisterMapping){
+            .valid = true, .physical = uop.dest_phys
         };
-        entry.has_destination = true;
-        entry.physical_destination = physical;
-        int slot = free_int_rs_slot(&cpu->current);
-        next->int_rs[slot] = (IntRSEntry){
-            .occupied = true,
-            .id = input->id,
-            .opcode = opcode,
-            .literal = input->instruction.imm,
-            .physical_destination = physical,
-            .rob_index = rob_index,
-            .ready = true
-        };
+        entry.arch_dest = uop.instruction.rd;
+        entry.dest_phys = uop.dest_phys;
     }
-    next->rob[rob_index] = entry;
-    next->rob_tail = (next->rob_tail + 1) % ROB_SIZE;
-    next->rob_count++;
-    next->dispatch.occupied = false;
+    if (fu != FU_NONE)
+    {
+        // a slot freed by issue this cycle is reusable only next cycle
+        next->rs[fu][free_rs_slot(&cpu->current, fu)] = uop;
+    }
+    next->rob.entry[uop.rob_index] = entry;
+    next->rob.tail = (next->rob.tail + 1) % ROB_SIZE;
+    next->rob.count++;
+    next->dispatch.valid = false;
     return 0;
 }
 
 static void
 cpu_decode(CPU *cpu)
 {
-    if (!cpu->current.decode.occupied || cpu->next.dispatch.occupied)
+    if (!cpu->current.decode.valid || cpu->next.dispatch.valid)
     {
         return;
     }
     // parsing already decoded operands; renaming/resource checks are not implemented
     cpu->next.dispatch = cpu->current.decode;
-    cpu->next.decode.occupied = false;
+    cpu->next.decode.valid = false;
     if (cpu->current.decode.instruction.opcode == OPCODE_HALT)
     {
         cpu->next.fetch_stopped = true;
@@ -214,17 +258,17 @@ cpu_decode(CPU *cpu)
 static int
 cpu_fetch(CPU *cpu)
 {
-    if (cpu->next.fetch_stopped || cpu->next.decode.occupied)
+    if (cpu->next.fetch_stopped || cpu->next.decode.valid)
     {
         return 0;
     }
     int pc = cpu->current.pc;
-    if (pc < 4000 || pc % 4 != 0 || pc > INT_MAX - 4)
+    if (pc < CODE_BASE || pc % 4 != 0 || pc > INT_MAX - 4)
     {
         fprintf(stderr, "Invalid instruction address: %d\n", pc);
         return -1;
     }
-    int index = (pc - 4000) / 4;
+    int index = (pc - CODE_BASE) / 4;
     // reaching the end of the file is not equivalent to committing HALT
     if (index == cpu->code_memory_size)
     {
@@ -235,12 +279,12 @@ cpu_fetch(CPU *cpu)
         fprintf(stderr, "Instruction address outside loaded program: %d\n", pc);
         return -1;
     }
-    cpu->next.decode = (FrontendLatch){
-        .occupied = true,
-        .id = cpu->current.next_instruction_id,
-        .pc = pc,
-        .instruction = cpu->code_memory[index]
-    };
+    Uop uop = uop_empty();
+    uop.valid = true;
+    uop.id = cpu->current.next_instruction_id;
+    uop.pc = pc;
+    uop.instruction = cpu->code_memory[index];
+    cpu->next.decode = uop;
     cpu->next.pc = pc + 4;
     cpu->next.next_instruction_id++;
     return 0;
@@ -265,9 +309,10 @@ cpu_step(CPU *cpu)
         return -1;
     }
     cpu->next = cpu->current;
-    // consume old latches without erasing replacements produced this cycle
-    cpu->next.int_fu = (IntFUStage){0};
-    cpu->next.int_result = (PendingResult){0};
+    // consume old FU latches and buses without erasing replacements produced this cycle
+    cpu->next.fu_int = cpu->next.fu_lsu = cpu->next.fu_br = (Uop){0};
+    cpu->next.fu_mul[0] = cpu->next.fu_mul[1] = (Uop){0};
+    memset(cpu->next.bus, 0, sizeof(cpu->next.bus));
     cpu_commit(cpu);
     if (!cpu->next.halted)
     {
@@ -288,46 +333,49 @@ cpu_step(CPU *cpu)
         cpu_update_operand_readiness(cpu);
     }
     // record completed transitions only; failed steps retain the last cycle's events
-    cpu->last_events = (FrontendEvents){0};
-    if (cpu->next.retired != cpu->current.retired)
+    const CPUState *current = &cpu->current;
+    const CPUState *next = &cpu->next;
+    FrontendEvents *events = &cpu->last_events;
+    *events = (FrontendEvents){0};
+    if (next->retired != current->retired)
     {
-        cpu->last_events.committed_id = cpu->current.rob[cpu->current.rob_head].id;
+        events->committed_id = current->rob.entry[current->rob.head].id;
     }
-    if (!cpu->next.halted)
+    if (!next->halted)
     {
-        cpu->last_events.issued_id = cpu->next.int_fu.occupied ? cpu->next.int_fu.id : 0;
-        cpu->last_events.executed_id = cpu->current.int_fu.occupied ? cpu->current.int_fu.id : 0;
-        if (cpu->current.int_result.valid)
+        events->issued_id = next->fu_int.valid ? next->fu_int.id : 0;
+        events->executed_id = current->fu_int.valid ? current->fu_int.id : 0;
+        const Bus *bus = &current->bus[BUS_INT];
+        if (bus->valid)
         {
-            cpu->last_events.written_id = cpu->current.int_result.id;
-            cpu->last_events.written_physical = cpu->current.int_result.physical_destination;
-            cpu->last_events.written_value = cpu->current.int_result.value;
+            events->written_id = bus->id;
+            events->written_physical = bus->dest_phys;
+            events->written_value = bus->value;
         }
     }
-    if (cpu->next.rob_tail != cpu->current.rob_tail)
+    if (next->rob.tail != current->rob.tail)
     {
-        const ROBEntry *entry = &cpu->next.rob[cpu->current.rob_tail];
-        cpu->last_events.dispatched_id = entry->id;
-        cpu->last_events.renamed = entry->has_destination;
-        cpu->last_events.architectural_destination = entry->instruction.rd;
-        cpu->last_events.physical_destination = entry->physical_destination;
+        const ROBEntry *entry = &next->rob.entry[current->rob.tail];
+        events->dispatched_id = entry->id;
+        events->renamed = entry->arch_dest != NONE;
+        events->architectural_destination = entry->arch_dest;
+        events->physical_destination = entry->dest_phys;
     }
     else
     {
-        cpu->last_events.dispatch_stall = cpu_dispatch_block_reason(cpu);
+        events->dispatch_stall = cpu_dispatch_block_reason(cpu);
     }
-    if (cpu->current.decode.occupied && cpu->next.dispatch.occupied
-        && cpu->next.dispatch.id == cpu->current.decode.id)
+    if (current->decode.valid && next->dispatch.valid
+        && next->dispatch.id == current->decode.id)
     {
-        cpu->last_events.decoded_id = cpu->current.decode.id;
+        events->decoded_id = current->decode.id;
     }
-    if (cpu->next.next_instruction_id != cpu->current.next_instruction_id)
+    if (next->next_instruction_id != current->next_instruction_id)
     {
-        cpu->last_events.fetched_id = cpu->next.decode.id;
+        events->fetched_id = next->decode.id;
     }
-    cpu->last_events.stopped_fetch = !cpu->current.fetch_stopped
-                                  && cpu->next.fetch_stopped;
-    cpu->next.clock = cpu->current.clock + 1;
+    events->stopped_fetch = !current->fetch_stopped && next->fetch_stopped;
+    cpu->next.clock = current->clock + 1;
     cpu->current = cpu->next;
     return cpu->current.halted ? 1 : 0;
 }

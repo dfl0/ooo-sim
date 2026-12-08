@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "cpu_state.h"
 
@@ -26,12 +27,15 @@ cpu_init(const char *filename)
 void
 cpu_reset(CPU *cpu)
 {
-    cpu->current = (CPUState){ .pc = 4000, .next_instruction_id = 1 };
-    for (int i = 0; i < UPRF_SIZE; ++i)
-    {
-        cpu->current.value_free.entries[i] = i;
-    }
-    cpu->current.value_free.count = UPRF_SIZE;
+    CPUState *state = &cpu->current;
+    int memory[DATA_MEMORY_SIZE];
+    memcpy(memory, state->memory, sizeof(memory));
+    *state = (CPUState){ .pc = CODE_BASE, .next_instruction_id = 1 };
+    memcpy(state->memory, memory, sizeof(memory));
+    freelist_init(&state->uprf_free, UPRF_SIZE);
+    freelist_init(&state->ucprf_free, UCPRF_SIZE);
+    state->redirect.checkpoint = NONE;
+    state->redirect.push_ras = NONE;
     cpu->next = cpu->current;
     cpu->last_events = (FrontendEvents){0};
 }
@@ -47,9 +51,9 @@ cpu_stop(CPU *cpu)
 }
 
 static void
-display_latch(const char *name, const FrontendLatch *latch)
+display_latch(const char *name, const Uop *latch)
 {
-    if (latch->occupied)
+    if (latch->valid)
     {
         printf("%s: PC=%d %s\n", name, latch->pc, latch->instruction.opcode_str);
     }
@@ -67,14 +71,9 @@ cpu_display(const CPU *cpu)
            cpu->current.fetch_stopped, cpu->current.halted);
     display_latch("Decode input", &cpu->current.decode);
     display_latch("Pending dispatch (not renamed)", &cpu->current.dispatch);
-    int rs_count = 0;
-    for (int i = 0; i < INT_RS_SIZE; ++i)
-    {
-        rs_count += cpu->current.int_rs[i].occupied;
-    }
     printf("ROB: %d/%d; Int RS: %d/%d; free value registers: %d/%d\n",
-           cpu->current.rob_count, ROB_SIZE, rs_count, INT_RS_SIZE,
-           cpu->current.value_free.count, UPRF_SIZE);
+           cpu->current.rob.count, ROB_SIZE, rs_count(&cpu->current, FU_INT),
+           INT_RS_SIZE, cpu->current.uprf_free.count, UPRF_SIZE);
     for (int i = 0; i < REG_FILE_SIZE; ++i)
     {
         if (cpu->current.front_map[i].valid)

@@ -7,9 +7,9 @@
 enum { VIEW_WIDTH = 96, FRONT_WIDTH = 16, PATH_WIDTH = 40 };
 
 static void
-print_instruction(const FrontendLatch *latch)
+print_instruction(const Uop *latch)
 {
-    if (!latch->occupied)
+    if (!latch->valid)
     {
         return;
     }
@@ -29,6 +29,9 @@ print_instruction(const FrontendLatch *latch)
         case OPCODE_STORE:
             printf(" R%d,R%d,#%d", ins->rs1, ins->rs2, ins->imm);
             break;
+        case OPCODE_STR:
+            printf(" R%d,R%d,R%d", ins->rs1, ins->rs2, ins->rs3);
+            break;
         case OPCODE_CMP:
             printf(" R%d,R%d", ins->rs1, ins->rs2);
             break;
@@ -43,7 +46,9 @@ print_instruction(const FrontendLatch *latch)
         case OPCODE_BNZ:
         case OPCODE_BLE:
         case OPCODE_BN:
+        case OPCODE_BNN:
         case OPCODE_BP:
+        case OPCODE_BNP:
             printf(" #%d", ins->imm);
             break;
         case OPCODE_NOP:
@@ -57,9 +62,9 @@ print_instruction(const FrontendLatch *latch)
 }
 
 static void
-latch_label(char *buffer, size_t size, const FrontendLatch *latch)
+latch_label(char *buffer, size_t size, const Uop *latch)
 {
-    if (latch->occupied)
+    if (latch->valid)
     {
         snprintf(buffer, size, "#%" PRIu64, latch->id);
         if (strlen(buffer) > FRONT_WIDTH)
@@ -126,7 +131,7 @@ cpu_pipeline(const CPU *cpu)
     if (events->executed_id)
     {
         printf("%s#%" PRIu64 " executes (tag P%d)", printed ? ", " : "",
-               events->executed_id, state->int_result.physical_destination);
+               events->executed_id, state->bus[BUS_INT].dest_phys);
         printed = 1;
     }
     if (events->dispatched_id)
@@ -175,7 +180,7 @@ cpu_pipeline(const CPU *cpu)
     {
         snprintf(fetch, sizeof(fetch), "stopped");
     }
-    else if (block_reason && state->decode.occupied)
+    else if (block_reason && state->decode.valid)
     {
         snprintf(fetch, sizeof(fetch), "stalled");
     }
@@ -189,18 +194,19 @@ cpu_pipeline(const CPU *cpu)
            FRONT_WIDTH, FRONT_WIDTH, fetch, FRONT_WIDTH, FRONT_WIDTH, decode,
            FRONT_WIDTH, FRONT_WIDTH, dispatch);
 
+    const Uop *int_rs = state->rs[FU_INT];
     int occupied = 0, ready = 0;
     for (int i = 0; i < INT_RS_SIZE; ++i)
     {
-        occupied += state->int_rs[i].occupied;
-        ready += state->int_rs[i].occupied && state->int_rs[i].ready;
+        occupied += int_rs[i].valid;
+        ready += int_rs[i].valid && uop_ready(&int_rs[i]);
     }
     char rs_summary[32];
     snprintf(rs_summary, sizeof(rs_summary), "%d/%d R:%d", occupied, INT_RS_SIZE, ready);
     char fu[32], stages[48], tag[32], data[32], bus[80];
-    if (state->int_fu.occupied)
+    if (state->fu_int.valid)
     {
-        snprintf(fu, sizeof(fu), "#%" PRIu64, state->int_fu.id);
+        snprintf(fu, sizeof(fu), "#%" PRIu64, state->fu_int.id);
     }
     else
     {
@@ -225,28 +231,28 @@ cpu_pipeline(const CPU *cpu)
     printf("INT RS entries:");
     for (int i = 0; i < INT_RS_SIZE; ++i)
     {
-        if (state->int_rs[i].occupied)
+        if (int_rs[i].valid)
         {
-            printf(" #%" PRIu64 ":%c", state->int_rs[i].id,
-                   state->int_rs[i].ready ? 'R' : 'W');
+            printf(" #%" PRIu64 ":%c", int_rs[i].id,
+                   uop_ready(&int_rs[i]) ? 'R' : 'W');
         }
     }
     puts(occupied ? "" : " -");
 
-    printf("\nROB  %d/%d\n", state->rob_count, ROB_SIZE);
+    printf("\nROB  %d/%d\n", state->rob.count, ROB_SIZE);
     printf("     %-7s %-5s %-24s %-21s %s\n", "id", "pc", "instruction",
            "destinations", "status");
-    for (int i = 0; i < state->rob_count; ++i)
+    for (int i = 0; i < state->rob.count; ++i)
     {
-        const ROBEntry *entry = &state->rob[(state->rob_head + i) % ROB_SIZE];
+        const ROBEntry *entry = &state->rob.entry[(state->rob.head + i) % ROB_SIZE];
         char instruction[64], destination[32], id[32];
         snprintf(id, sizeof(id), "#%" PRIu64, entry->id);
-        if (entry->has_destination)
+        if (entry->arch_dest != NONE)
         {
             snprintf(instruction, sizeof(instruction), "MOVC R%d,#%d",
                      entry->instruction.rd, entry->instruction.imm);
             snprintf(destination, sizeof(destination), "R%d->P%d",
-                     entry->instruction.rd, entry->physical_destination);
+                     entry->arch_dest, entry->dest_phys);
         }
         else
         {
@@ -254,11 +260,11 @@ cpu_pipeline(const CPU *cpu)
             snprintf(destination, sizeof(destination), "-");
         }
         const char *status = entry->complete ? "done" : "waiting";
-        if (state->int_fu.occupied && state->int_fu.id == entry->id)
+        if (state->fu_int.valid && state->fu_int.id == entry->id)
         {
             status = "issued";
         }
-        if (state->int_result.valid && state->int_result.id == entry->id)
+        if (state->bus[BUS_INT].valid && state->bus[BUS_INT].id == entry->id)
         {
             status = "data pending";
         }
@@ -266,12 +272,12 @@ cpu_pipeline(const CPU *cpu)
                instruction, destination, status,
                i == 0 ? " <- head" : "");
     }
-    if (state->rob_count == 0)
+    if (state->rob.count == 0)
     {
         puts("     -");
     }
     puts("\nFront-end instructions (not ROB entries):");
-    if (!state->dispatch.occupied && !state->decode.occupied)
+    if (!state->dispatch.valid && !state->decode.valid)
     {
         puts("     -");
     }
