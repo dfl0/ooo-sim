@@ -27,6 +27,11 @@ void
 cpu_reset(CPU *cpu)
 {
     cpu->current = (CPUState){ .pc = 4000, .next_instruction_id = 1 };
+    for (int i = 0; i < UPRF_SIZE; ++i)
+    {
+        cpu->current.value_free.entries[i] = i;
+    }
+    cpu->current.value_free.count = UPRF_SIZE;
     cpu->next = cpu->current;
     cpu->last_events = (FrontendEvents){0};
 }
@@ -57,12 +62,28 @@ display_latch(const char *name, const FrontendLatch *latch)
 void
 cpu_display(const CPU *cpu)
 {
-    printf("Front end only: cycle=%d next PC=%d fetch stopped=%d halted=%d\n",
+    printf("Dispatch only: cycle=%d next PC=%d fetch stopped=%d halted=%d\n",
            cpu->current.clock, cpu->current.pc,
            cpu->current.fetch_stopped, cpu->current.halted);
     display_latch("Decode input", &cpu->current.decode);
     display_latch("Pending dispatch (not renamed)", &cpu->current.dispatch);
-    puts("Dispatch through commit are not implemented.");
+    int rs_count = 0;
+    for (int i = 0; i < INT_RS_SIZE; ++i)
+    {
+        rs_count += cpu->current.int_rs[i].occupied;
+    }
+    printf("ROB: %d/%d; Int RS: %d/%d; free value registers: %d/%d\n",
+           cpu->current.rob_count, ROB_SIZE, rs_count, INT_RS_SIZE,
+           cpu->current.value_free.count, UPRF_SIZE);
+    for (int i = 0; i < REG_FILE_SIZE; ++i)
+    {
+        if (cpu->current.front_map[i].valid)
+        {
+            printf("Front mapping: R%d -> P%d\n", i,
+                   cpu->current.front_map[i].physical);
+        }
+    }
+    puts("Issue, execution, writeback, and commit are not implemented.");
 }
 
 void

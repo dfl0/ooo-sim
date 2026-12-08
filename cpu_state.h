@@ -7,6 +7,28 @@
 #include "cpu.h"
 #include "instruction.h"
 
+enum { UPRF_SIZE = 128, ROB_SIZE = 64, INT_RS_SIZE = 4 };
+
+typedef struct PhysicalRegister
+{
+    int value;
+    bool value_valid;
+} PhysicalRegister;
+
+typedef struct RegisterMapping
+{
+    bool valid;
+    int physical;
+} RegisterMapping;
+
+typedef struct ValueFreeList
+{
+    int entries[UPRF_SIZE];
+    int head;
+    int tail;
+    int count;
+} ValueFreeList;
+
 typedef struct FrontendLatch
 {
     bool occupied;
@@ -14,6 +36,27 @@ typedef struct FrontendLatch
     int pc;
     Instruction instruction;
 } FrontendLatch;
+
+typedef struct ROBEntry
+{
+    uint64_t id;
+    int pc;
+    Instruction instruction;
+    bool has_destination;
+    int physical_destination;
+    bool complete;
+} ROBEntry;
+
+typedef struct IntRSEntry
+{
+    bool occupied;
+    uint64_t id;
+    int opcode;
+    int literal;
+    int physical_destination;
+    int rob_index;
+    bool ready;
+} IntRSEntry;
 
 typedef struct CPUState
 {
@@ -24,6 +67,15 @@ typedef struct CPUState
     bool halted;
     FrontendLatch decode;
     FrontendLatch dispatch;
+    PhysicalRegister uprf[UPRF_SIZE];
+    RegisterMapping front_map[REG_FILE_SIZE];
+    RegisterMapping back_map[REG_FILE_SIZE];
+    ValueFreeList value_free;
+    ROBEntry rob[ROB_SIZE];
+    int rob_head;
+    int rob_tail;
+    int rob_count;
+    IntRSEntry int_rs[INT_RS_SIZE];
 } CPUState;
 
 // display history, not scheduling or forwarding state
@@ -31,6 +83,10 @@ typedef struct FrontendEvents
 {
     uint64_t fetched_id;
     uint64_t decoded_id;
+    uint64_t dispatched_id;
+    bool renamed;
+    int architectural_destination;
+    int physical_destination;
     const char *dispatch_stall;
     bool stopped_fetch;
 } FrontendEvents;

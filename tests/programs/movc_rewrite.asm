@@ -1,0 +1,3 @@
+MOVC R1,#3
+MOVC R1,#5
+HALT

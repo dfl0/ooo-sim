@@ -107,6 +107,16 @@ cpu_pipeline(const CPU *cpu)
 
     printf("events: ");
     int printed = 0;
+    if (events->dispatched_id)
+    {
+        printf("%s#%" PRIu64 " dispatches", printed ? ", " : "", events->dispatched_id);
+        printed = 1;
+        if (events->renamed)
+        {
+            printf(" (R%d->P%d)", events->architectural_destination,
+                   events->physical_destination);
+        }
+    }
     if (events->decoded_id)
     {
         printf("%s#%" PRIu64 " decodes", printed ? ", " : "",
@@ -157,11 +167,58 @@ cpu_pipeline(const CPU *cpu)
            FRONT_WIDTH, FRONT_WIDTH, fetch, FRONT_WIDTH, FRONT_WIDTH, decode,
            FRONT_WIDTH, FRONT_WIDTH, dispatch);
 
-    print_path("INT", "n/a", "FU [n/a  ] ", "n/a");
+    int occupied = 0, ready = 0;
+    for (int i = 0; i < INT_RS_SIZE; ++i)
+    {
+        occupied += state->int_rs[i].occupied;
+        ready += state->int_rs[i].occupied && state->int_rs[i].ready;
+    }
+    char rs_summary[32];
+    snprintf(rs_summary, sizeof(rs_summary), "%d/%d R:%d", occupied, INT_RS_SIZE, ready);
+    print_path("INT", rs_summary, "FU [n/a  ] ", "n/a");
     print_path("MUL", "n/a", "M1 [n/a  ] > M2 [n/a  ] ", "n/a");
     print_path("MEM", "n/a", "AGU[n/a  ] > LSQ[n/a  ] > MEM[n/a  ] ", "n/a");
     print_path("BR",  "n/a", "FU [n/a  ] ", "n/a");
-    puts("\nROB: n/a");
+    printf("INT RS entries:");
+    for (int i = 0; i < INT_RS_SIZE; ++i)
+    {
+        if (state->int_rs[i].occupied)
+        {
+            printf(" #%" PRIu64 ":%c", state->int_rs[i].id,
+                   state->int_rs[i].ready ? 'R' : 'W');
+        }
+    }
+    puts(occupied ? "" : " -");
+
+    printf("\nROB  %d/%d\n", state->rob_count, ROB_SIZE);
+    printf("     %-7s %-5s %-24s %-21s %s\n", "id", "pc", "instruction",
+           "destinations", "status");
+    for (int i = 0; i < state->rob_count; ++i)
+    {
+        const ROBEntry *entry = &state->rob[(state->rob_head + i) % ROB_SIZE];
+        char instruction[64], destination[32], id[32];
+        snprintf(id, sizeof(id), "#%" PRIu64, entry->id);
+        if (entry->has_destination)
+        {
+            snprintf(instruction, sizeof(instruction), "MOVC R%d,#%d",
+                     entry->instruction.rd, entry->instruction.imm);
+            snprintf(destination, sizeof(destination), "R%d->P%d",
+                     entry->instruction.rd, entry->physical_destination);
+        }
+        else
+        {
+            snprintf(instruction, sizeof(instruction), "%s", entry->instruction.opcode_str);
+            snprintf(destination, sizeof(destination), "-");
+        }
+        const char *status = entry->complete ? "done" : "waiting";
+        printf("     %-7s %-5d %-24s %-21s %-12s%s\n", id, entry->pc,
+               instruction, destination, status,
+               i == 0 ? " <- head" : "");
+    }
+    if (state->rob_count == 0)
+    {
+        puts("     -");
+    }
     puts("\nFront-end instructions (not ROB entries):");
     if (!state->dispatch.occupied && !state->decode.occupied)
     {
@@ -171,5 +228,5 @@ cpu_pipeline(const CPU *cpu)
     print_instruction(&state->decode);
     puts("\nBoxes: next-cycle occupants; events/BUS: traffic during the completed cycle.");
     puts("BUS T=tag, D=data; RS R=ready, W=waiting; -=empty; n/a=unimplemented.");
-    puts("D/R1 decodes only; dispatch through commit is unimplemented.");
+    puts("D/R1 decodes only; MOVC/HALT dispatch works; issue through commit is unimplemented.");
 }

@@ -30,20 +30,104 @@ cpu_execute(CPU *cpu)
     (void)cpu;
 }
 
+static int
+free_int_rs_slot(const CPUState *state)
+{
+    for (int i = 0; i < INT_RS_SIZE; ++i)
+    {
+        if (!state->int_rs[i].occupied)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
 const char *
 cpu_dispatch_block_reason(const CPU *cpu)
 {
-    return cpu->current.dispatch.occupied ? "dispatch not implemented" : NULL;
+    const CPUState *state = &cpu->current;
+    if (!state->dispatch.occupied)
+    {
+        return NULL;
+    }
+    int opcode = state->dispatch.instruction.opcode;
+    if (opcode != OPCODE_MOVC && opcode != OPCODE_HALT)
+    {
+        return "unsupported opcode";
+    }
+    if (state->rob_count == ROB_SIZE)
+    {
+        return "ROB full";
+    }
+    if (opcode == OPCODE_MOVC)
+    {
+        if (free_int_rs_slot(state) < 0)
+        {
+            return "Int RS full";
+        }
+        if (state->value_free.count == 0)
+        {
+            return "no free value register";
+        }
+    }
+    return NULL;
 }
 
 static int
 cpu_dispatch(CPU *cpu)
 {
-    if (cpu->current.dispatch.occupied)
+    const FrontendLatch *input = &cpu->current.dispatch;
+    if (!input->occupied)
     {
-        fprintf(stderr, "Dispatch is not implemented; state is unchanged.\n");
+        return 0;
+    }
+    int opcode = input->instruction.opcode;
+    if (opcode != OPCODE_MOVC && opcode != OPCODE_HALT)
+    {
+        fprintf(stderr, "Dispatch is not implemented for %s; state is unchanged.\n",
+                input->instruction.opcode_str);
         return -1;
     }
+    if (cpu_dispatch_block_reason(cpu) != NULL)
+    {
+        return 0;
+    }
+
+    CPUState *next = &cpu->next;
+    int rob_index = next->rob_tail;
+    ROBEntry entry = {
+        .id = input->id,
+        .pc = input->pc,
+        .instruction = input->instruction,
+        .complete = opcode == OPCODE_HALT
+    };
+    if (opcode == OPCODE_MOVC)
+    {
+        int physical = next->value_free.entries[next->value_free.head];
+        next->value_free.head = (next->value_free.head + 1) % UPRF_SIZE;
+        next->value_free.count--;
+        next->uprf[physical].value_valid = false;
+        next->front_map[input->instruction.rd] = (RegisterMapping){
+            .valid = true, .physical = physical
+        };
+        entry.has_destination = true;
+        entry.physical_destination = physical;
+        int slot = free_int_rs_slot(&cpu->current);
+        next->int_rs[slot] = (IntRSEntry){
+            .occupied = true,
+            .id = input->id,
+            .opcode = opcode,
+            .literal = input->instruction.imm,
+            .physical_destination = physical,
+            .rob_index = rob_index,
+            .ready = true
+        };
+    }
+    next->rob[rob_index] = entry;
+    next->rob_tail = (next->rob_tail + 1) % ROB_SIZE;
+    next->rob_count++;
+    next->dispatch.occupied = false;
     return 0;
 }
 
@@ -138,7 +222,18 @@ cpu_step(CPU *cpu)
     }
     // record completed transitions only; failed steps retain the last cycle's events
     cpu->last_events = (FrontendEvents){0};
-    cpu->last_events.dispatch_stall = cpu_dispatch_block_reason(cpu);
+    if (cpu->next.rob_tail != cpu->current.rob_tail)
+    {
+        const ROBEntry *entry = &cpu->next.rob[cpu->current.rob_tail];
+        cpu->last_events.dispatched_id = entry->id;
+        cpu->last_events.renamed = entry->has_destination;
+        cpu->last_events.architectural_destination = entry->instruction.rd;
+        cpu->last_events.physical_destination = entry->physical_destination;
+    }
+    else
+    {
+        cpu->last_events.dispatch_stall = cpu_dispatch_block_reason(cpu);
+    }
     if (cpu->current.decode.occupied && cpu->next.dispatch.occupied
         && cpu->next.dispatch.id == cpu->current.decode.id)
     {
