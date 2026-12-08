@@ -1,0 +1,8 @@
+# build output
+*.o
+*.d
+cpu_sim
+tests/test_*
+!tests/test_*.c
+*.dSYM/
+build/
