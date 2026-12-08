@@ -2,7 +2,7 @@ CC = cc
 CFLAGS = -std=c11 -g -Wall -Wextra -Wpedantic
 
 OBJECTS = main.o cpu_driver.o cpu.o cpu_view.o file_parser.o
-TESTS = tests/test_dispatch tests/test_execution
+TESTS = tests/test_dispatch tests/test_execution tests/test_parser
 
 .PHONY: all clean test
 all: cpu_sim
@@ -16,12 +16,16 @@ cpu_sim: $(OBJECTS)
 file_parser.o: instruction.h
 cpu.o cpu_driver.o cpu_view.o: cpu_state.h instruction.h
 
+tests/test_parser: tests/test_parser.c file_parser.o instruction.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I. $(LDFLAGS) -o $@ $< file_parser.o $(LDLIBS)
+
 tests/test_%: tests/test_%.c cpu.o cpu_driver.o cpu_view.o file_parser.o cpu_state.h instruction.h cpu.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I. $(LDFLAGS) -o $@ $< cpu.o cpu_driver.o cpu_view.o file_parser.o $(LDLIBS)
 
 test: $(TESTS)
 	./tests/test_dispatch tests/programs/movc_rewrite.asm
 	./tests/test_execution tests/programs/movc_rewrite.asm
+	./tests/test_parser tests/programs/all_opcodes.asm
 
 clean:
 	rm -f $(OBJECTS) cpu_sim $(TESTS)

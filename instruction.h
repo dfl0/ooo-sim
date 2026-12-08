@@ -38,6 +38,10 @@ _Static_assert(CHAR_BIT == 8 && sizeof(int) == 4
 #define OPCODE_JALR 0x15
 #define OPCODE_NOP 0x16
 #define OPCODE_RET 0x17
+#define OPCODE_BNN 0x18
+#define OPCODE_BNP 0x19
+#define OPCODE_LDR 0x1a
+#define OPCODE_STR 0x1b
 
 typedef struct Instruction
 {
@@ -46,6 +50,7 @@ typedef struct Instruction
     int rd;
     int rs1;
     int rs2;
+    int rs3;
     int imm;
 } Instruction;
 

@@ -167,6 +167,26 @@ set_opcode_str(const char *opcode_str)
         return OPCODE_RET;
     }
 
+    if (strcmp(opcode_str, "BNN") == 0)
+    {
+        return OPCODE_BNN;
+    }
+
+    if (strcmp(opcode_str, "BNP") == 0)
+    {
+        return OPCODE_BNP;
+    }
+
+    if (strcmp(opcode_str, "LDR") == 0)
+    {
+        return OPCODE_LDR;
+    }
+
+    if (strcmp(opcode_str, "STR") == 0)
+    {
+        return OPCODE_STR;
+    }
+
     fprintf(stderr, "CPU_Error: Unknown opcode: %s\n", opcode_str);
     exit(EXIT_FAILURE);
 }
@@ -279,7 +299,9 @@ create_instruction(Instruction *ins, char *buffer)
         case OPCODE_BNZ:
         case OPCODE_BLE:
         case OPCODE_BN:
+        case OPCODE_BNN:
         case OPCODE_BP:
+        case OPCODE_BNP:
             format = "#";
             break;
         case OPCODE_NOP:
@@ -311,6 +333,7 @@ create_instruction(Instruction *ins, char *buffer)
         case OPCODE_AND:
         case OPCODE_OR:
         case OPCODE_XOR:
+        case OPCODE_LDR:
         {
             ins->rd = get_num_from_string(tokens[0]);
             ins->rs1 = get_num_from_string(tokens[1]);
@@ -359,11 +382,21 @@ create_instruction(Instruction *ins, char *buffer)
             break;
         }
 
+        case OPCODE_STR:
+        {
+            ins->rs1 = get_num_from_string(tokens[0]);
+            ins->rs2 = get_num_from_string(tokens[1]);
+            ins->rs3 = get_num_from_string(tokens[2]);
+            break;
+        }
+
         case OPCODE_BZ:
         case OPCODE_BNZ:
         case OPCODE_BLE:
         case OPCODE_BN:
+        case OPCODE_BNN:
         case OPCODE_BP:
+        case OPCODE_BNP:
         {
             ins->imm = get_num_from_string(tokens[0]);
             break;
