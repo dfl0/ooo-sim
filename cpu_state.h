@@ -106,6 +106,7 @@ typedef struct FreeList
     int head;
     int tail;
     int count;
+    uint64_t allocs; // total ever allocated
 } FreeList;
 
 typedef struct RegisterMapping
@@ -211,8 +212,10 @@ typedef struct Checkpoint
     uint64_t owner_id;
     RegisterMapping front_map[RAT_SIZE];
     RegisterMapping back_map[RAT_SIZE]; // not restored on rollback
-    int uprf_free_head, uprf_free_count;
-    int ucprf_free_head, ucprf_free_count;
+    int uprf_free_head;
+    uint64_t uprf_free_allocs;
+    int ucprf_free_head;
+    uint64_t ucprf_free_allocs;
     int bis_tail, bis_count;
     Ras ras;
 } Checkpoint;
@@ -308,6 +311,7 @@ freelist_alloc(FreeList *list)
     int reg = list->entries[list->head];
     list->head = (list->head + 1) % list->size;
     list->count--;
+    list->allocs++;
     return reg;
 }
 
@@ -357,5 +361,10 @@ uop_empty(void)
     uop.pred_next_pc = NONE;
     return uop;
 }
+
+int state_checkpoint_save(CPUState *state, uint64_t branch_id);
+void state_checkpoint_restore(CPUState *state, int checkpoint);
+void state_checkpoint_release(CPUState *state, int checkpoint);
+void state_flush_after(CPUState *state, uint64_t id);
 
 #endif
