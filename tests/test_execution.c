@@ -40,22 +40,22 @@ test_addl_dependency(const char *program, bool stall_dispatch)
         cpu->current.ucprf_free.count = UCPRF_SIZE;
     }
     assert(cpu_step(cpu) == 0);
-    assert(cpu->last_events.dispatched_id == 2 && cpu->last_events.issued_id != 2);
+    assert(cpu->last_events.dispatched_id == 2 && cpu->last_events.issued_id[FU_INT] != 2);
     RegisterMapping cc = cpu->current.front_map[RAT_CC];
     assert(cc.valid && !cpu->current.ucprf[cc.physical].valid);
     assert(!cpu->current.back_map[RAT_CC].valid);
     if (!stall_dispatch)
     {
         assert(cpu_step(cpu) == 0);
-        assert(cpu->last_events.executed_id == 1 && cpu->last_events.issued_id == 0);
+        assert(cpu->current.bus[BUS_INT].id == 1 && cpu->last_events.issued_id[FU_INT] == 0);
         assert(!cpu->current.uprf[cpu->current.front_map[1].physical].value_valid);
     }
     assert(cpu_step(cpu) == 0);
     assert(cpu->current.clock == (stall_dispatch ? 7 : 6));
-    assert(cpu->last_events.issued_id == 2 && cpu->current.fu_int.src[0].value == 3);
-    assert(cpu_step(cpu) == 0 && cpu->last_events.executed_id == 2);
+    assert(cpu->last_events.issued_id[FU_INT] == 2 && cpu->current.fu_int.src[0].value == 3);
+    assert(cpu_step(cpu) == 0 && cpu->current.bus[BUS_INT].id == 2);
     assert(!cpu->current.ucprf[cc.physical].valid);
-    assert(cpu_step(cpu) == 0 && cpu->last_events.written_id == 2);
+    assert(cpu_step(cpu) == 0 && cpu->last_events.writeback[BUS_INT].id == 2);
     assert(cpu->current.ucprf[cc.physical].valid);
     assert(!cpu->current.back_map[2].valid && !cpu->current.back_map[RAT_CC].valid);
     assert(cpu_step(cpu) == 0 && cpu->last_events.committed_id == 2);
@@ -98,10 +98,47 @@ test_int_dependencies(const char *program)
     cpu_stop(cpu);
 }
 
+static void
+test_mul_dependencies(const char *program)
+{
+    CPU *cpu = cpu_init(program);
+    assert(cpu != NULL);
+    const CPUState *state = &cpu->current;
+    for (int cycle = 1; cycle <= 8; ++cycle)
+    {
+        assert(cpu_step(cpu) == 0);
+    }
+    assert(state->fu_mul[0].valid && state->fu_mul[0].id == 4);
+    assert(state->fu_mul[1].valid && state->fu_mul[1].id == 3);
+    assert(!state->bus[BUS_MUL].valid);
+
+    assert(cpu_step(cpu) == 0);
+    const Bus *bus = &state->bus[BUS_MUL];
+    assert(bus->valid && bus->id == 3 && bus->value == -12 && bus->flags == FLAG_N);
+    int product = bus->dest_phys;
+    assert(!state->uprf[product].value_valid);
+    assert(cpu_step(cpu) == 0);
+    assert(state->uprf[product].value_valid && state->uprf[product].value == -12);
+    assert(bus->valid && bus->id == 4 && bus->value == 16);
+    assert(!state->fu_int.valid);
+    assert(cpu_step(cpu) == 0);
+    assert(state->fu_int.valid && state->fu_int.id == 5);
+    assert(state->fu_int.src[0].value == -12 && state->fu_int.src[1].value == 16);
+
+    for (int cycle = 12; cycle <= 15; ++cycle)
+    {
+        assert(cpu_step(cpu) == (cycle == 15 ? 1 : 0));
+    }
+    assert(state->halted && state->retired == 6);
+    RegisterMapping sum = state->back_map[5];
+    assert(sum.valid && state->uprf[sum.physical].value == 4);
+    cpu_stop(cpu);
+}
+
 int
 main(int argc, char **argv)
 {
-    assert(argc == 4);
+    assert(argc == 5);
     CPU *cpu = cpu_init(argv[1]);
     assert(cpu != NULL);
     // MOVC R1,#3; MOVC R1,#5; HALT
@@ -109,9 +146,9 @@ main(int argc, char **argv)
     {
         assert(cpu_step(cpu) == (cycle == 9 ? 1 : 0));
         assert(cpu->current.clock == cycle);
-        assert(cpu->last_events.issued_id == (cycle == 4 ? 1 : cycle == 5 ? 2 : 0));
-        assert(cpu->last_events.executed_id == (cycle == 5 ? 1 : cycle == 6 ? 2 : 0));
-        assert(cpu->last_events.written_id == (cycle == 6 ? 1 : cycle == 7 ? 2 : 0));
+        assert(cpu->last_events.issued_id[FU_INT] == (cycle == 4 ? 1 : cycle == 5 ? 2 : 0));
+        assert(cpu->current.bus[BUS_INT].id == (cycle == 5 ? 1 : cycle == 6 ? 2 : 0));
+        assert(cpu->last_events.writeback[BUS_INT].id == (cycle == 6 ? 1 : cycle == 7 ? 2 : 0));
         assert(cpu->last_events.committed_id == (cycle >= 7 ? cycle - 6u : 0));
         if (cycle == 5)
         {
@@ -153,11 +190,11 @@ main(int argc, char **argv)
         cpu->current.rs[FU_INT][i].rob_index = i;
     }
     assert(cpu_step(cpu) == 0);
-    assert(cpu->last_events.issued_id == 1);
+    assert(cpu->last_events.issued_id[FU_INT] == 1);
     assert(cpu->current.dispatch.valid && !cpu->current.rs[FU_INT][3].valid);
     assert(strcmp(cpu->last_events.dispatch_stall, "Int RS full") == 0);
     assert(cpu_step(cpu) == 0);
-    assert(cpu->last_events.issued_id == 2 && cpu->last_events.dispatched_id == 5);
+    assert(cpu->last_events.issued_id[FU_INT] == 2 && cpu->last_events.dispatched_id == 5);
     assert(cpu->current.rs[FU_INT][3].id == 5);
 
     // a physical register released at commit is allocatable only next cycle
@@ -210,5 +247,6 @@ main(int argc, char **argv)
     test_addl_dependency(argv[2], false);
     test_addl_dependency(argv[2], true);
     test_int_dependencies(argv[3]);
+    test_mul_dependencies(argv[4]);
     return 0;
 }

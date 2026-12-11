@@ -101,6 +101,64 @@ print_path(const char *name, const char *rs, const char *stages, const char *bus
     printf("%-4s RS[%-12.12s] > %s> BUS[%-13.13s]\n", name, rs, path, bus);
 }
 
+static void
+print_execution_path(const CPUState *state, const FrontendEvents *events, FuKind fu)
+{
+    int capacity = rs_capacity(fu);
+    int ready = 0;
+    for (int i = 0; i < capacity; ++i)
+    {
+        const Uop *uop = &state->rs[fu][i];
+        ready += uop->valid && uop_ready(uop);
+    }
+    char rs[32], stages[48], first[32], second[32];
+    snprintf(rs, sizeof(rs), "%d/%d R:%d", rs_count(state, fu), capacity, ready);
+    BusKind bus = fu == FU_MUL ? BUS_MUL : BUS_INT;
+    if (fu == FU_MUL)
+    {
+        latch_label(first, sizeof(first), &state->fu_mul[0]);
+        latch_label(second, sizeof(second), &state->fu_mul[1]);
+        snprintf(stages, sizeof(stages), "M1 [%-5.5s] > M2 [%-5.5s] ", first, second);
+    }
+    else
+    {
+        latch_label(first, sizeof(first), &state->fu_int);
+        snprintf(stages, sizeof(stages), "FU [%-5.5s] ", first);
+    }
+    char tag[32] = "-", data[32] = "-", traffic[80];
+    if (state->bus[bus].valid)
+    {
+        snprintf(tag, sizeof(tag), "#%" PRIu64, state->bus[bus].id);
+    }
+    if (events->writeback[bus].valid)
+    {
+        snprintf(data, sizeof(data), "#%" PRIu64, events->writeback[bus].id);
+    }
+    snprintf(traffic, sizeof(traffic), "T:%s D:%s", tag, data);
+    print_path(fu == FU_MUL ? "MUL" : "INT", rs, stages, traffic);
+}
+
+static void
+print_rs_entries(const CPUState *state, FuKind fu)
+{
+    printf("%s RS entries:", fu == FU_MUL ? "MUL" : "INT");
+    for (int i = 0; i < rs_capacity(fu); ++i)
+    {
+        const Uop *uop = &state->rs[fu][i];
+        if (uop->valid)
+        {
+            printf(" #%" PRIu64 ":%c", uop->id, uop_ready(uop) ? 'R' : 'W');
+        }
+    }
+    puts(rs_count(state, fu) ? "" : " -");
+}
+
+static bool
+in_stage(const Uop *uop, uint64_t id)
+{
+    return uop->valid && uop->id == id;
+}
+
 void
 cpu_pipeline(const CPU *cpu)
 {
@@ -123,29 +181,43 @@ cpu_pipeline(const CPU *cpu)
         printf("#%" PRIu64 " commits", events->committed_id);
         printed = 1;
     }
-    if (events->written_id)
+    for (int b = 0; b < NUM_BUSES; ++b)
     {
-        printf("%s#%" PRIu64 " writes back (", printed ? ", " : "", events->written_id);
-        if (events->written_physical != NONE)
+        const Bus *bus = &events->writeback[b];
+        if (!bus->valid)
         {
-            printf("P%d=%d", events->written_physical, events->written_value);
+            continue;
         }
-        if (events->written_cc != NONE)
+        printf("%s#%" PRIu64 " writes back (", printed ? ", " : "", bus->id);
+        if (bus->dest_phys != NONE)
         {
-            printf("%sC%d", events->written_physical != NONE ? ", " : "", events->written_cc);
+            printf("P%d=%d", bus->dest_phys, bus->value);
+        }
+        if (bus->dest_cc != NONE)
+        {
+            printf("%sC%d", bus->dest_phys != NONE ? ", " : "", bus->dest_cc);
         }
         putchar(')');
         printed = 1;
     }
-    if (events->issued_id)
+    for (int fu = 0; fu < NUM_FUS; ++fu)
     {
-        printf("%s#%" PRIu64 " issues", printed ? ", " : "", events->issued_id);
-        printed = 1;
+        if (events->issued_id[fu])
+        {
+            printf("%s#%" PRIu64 " issues%s", printed ? ", " : "",
+                   events->issued_id[fu], fu == FU_MUL ? " to M1" : "");
+            printed = 1;
+        }
     }
-    if (events->executed_id)
+    for (int b = 0; b < NUM_BUSES; ++b)
     {
-        const Bus *bus = &state->bus[BUS_INT];
-        printf("%s#%" PRIu64 " executes (tag ", printed ? ", " : "", events->executed_id);
+        const Bus *bus = &state->bus[b];
+        if (!bus->valid)
+        {
+            continue;
+        }
+        printf("%s#%" PRIu64 " %s (tag ", printed ? ", " : "",
+               bus->id, b == BUS_MUL ? "finishes M2" : "executes");
         if (bus->dest_phys != NONE)
         {
             printf("P%d", bus->dest_phys);
@@ -217,50 +289,12 @@ cpu_pipeline(const CPU *cpu)
            FRONT_WIDTH, FRONT_WIDTH, fetch, FRONT_WIDTH, FRONT_WIDTH, decode,
            FRONT_WIDTH, FRONT_WIDTH, dispatch);
 
-    const Uop *int_rs = state->rs[FU_INT];
-    int occupied = 0, ready = 0;
-    for (int i = 0; i < INT_RS_SIZE; ++i)
-    {
-        occupied += int_rs[i].valid;
-        ready += int_rs[i].valid && uop_ready(&int_rs[i]);
-    }
-    char rs_summary[32];
-    snprintf(rs_summary, sizeof(rs_summary), "%d/%d R:%d", occupied, INT_RS_SIZE, ready);
-    char fu[32], stages[48], tag[32], data[32], bus[80];
-    if (state->fu_int.valid)
-    {
-        snprintf(fu, sizeof(fu), "#%" PRIu64, state->fu_int.id);
-    }
-    else
-    {
-        snprintf(fu, sizeof(fu), "-");
-    }
-    snprintf(stages, sizeof(stages), "FU [%-5.5s] ", fu);
-    snprintf(tag, sizeof(tag), "-");
-    snprintf(data, sizeof(data), "-");
-    if (events->executed_id)
-    {
-        snprintf(tag, sizeof(tag), "#%" PRIu64, events->executed_id);
-    }
-    if (events->written_id)
-    {
-        snprintf(data, sizeof(data), "#%" PRIu64, events->written_id);
-    }
-    snprintf(bus, sizeof(bus), "T:%s D:%s", tag, data);
-    print_path("INT", rs_summary, stages, bus);
-    print_path("MUL", "n/a", "M1 [n/a  ] > M2 [n/a  ] ", "n/a");
+    print_execution_path(state, events, FU_INT);
+    print_execution_path(state, events, FU_MUL);
     print_path("MEM", "n/a", "AGU[n/a  ] > LSQ[n/a  ] > MEM[n/a  ] ", "n/a");
     print_path("BR",  "n/a", "FU [n/a  ] ", "n/a");
-    printf("INT RS entries:");
-    for (int i = 0; i < INT_RS_SIZE; ++i)
-    {
-        if (int_rs[i].valid)
-        {
-            printf(" #%" PRIu64 ":%c", int_rs[i].id,
-                   uop_ready(&int_rs[i]) ? 'R' : 'W');
-        }
-    }
-    puts(occupied ? "" : " -");
+    print_rs_entries(state, FU_INT);
+    print_rs_entries(state, FU_MUL);
 
     printf("\nROB  %d/%d\n", state->rob.count, ROB_SIZE);
     printf("     %-7s %-5s %-25s %-21s %s\n", "id", "pc", "instruction",
@@ -287,13 +321,21 @@ cpu_pipeline(const CPU *cpu)
             snprintf(destination, sizeof(destination), "-");
         }
         const char *status = entry->complete ? "done" : "waiting";
-        if (state->fu_int.valid && state->fu_int.id == entry->id)
+        if (in_stage(&state->fu_int, entry->id) || in_stage(&state->fu_mul[0], entry->id))
         {
             status = "issued";
         }
-        if (state->bus[BUS_INT].valid && state->bus[BUS_INT].id == entry->id)
+        if (in_stage(&state->fu_mul[1], entry->id))
         {
-            status = "data pending";
+            status = "in M2";
+        }
+        for (int b = 0; b < NUM_BUSES; ++b)
+        {
+            if (state->bus[b].valid && state->bus[b].id == entry->id)
+            {
+                status = "data pending";
+                break;
+            }
         }
         printf("     %-7s %-5d %-25s %-21s %-12s%s\n", id, entry->pc,
                instruction, destination, status,
@@ -312,5 +354,4 @@ cpu_pipeline(const CPU *cpu)
     print_instruction(&state->decode);
     puts("\nBoxes: next-cycle occupants; events/BUS: traffic during the completed cycle.");
     puts("BUS T=tag, D=data; RS R=ready, W=waiting; -=empty; n/a=unimplemented.");
-    puts("Only Int FU operations and HALT are implemented.");
 }

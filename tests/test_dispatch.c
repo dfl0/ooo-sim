@@ -110,8 +110,8 @@ main(int argc, char **argv)
     assert(cpu->current.rs[FU_INT][0].rob_index == ROB_SIZE - 1);
 
     prepare_dispatch(cpu, OPCODE_MOVC);
-    cpu->current.dispatch.instruction.opcode = OPCODE_MUL;
-    strcpy(cpu->current.dispatch.instruction.opcode_str, "MUL");
+    cpu->current.dispatch.instruction.opcode = OPCODE_LOAD;
+    strcpy(cpu->current.dispatch.instruction.opcode_str, "LOAD");
     CPUState before = cpu->current;
     assert(cpu_step(cpu) == -1);
     assert(memcmp(&before, &cpu->current, sizeof(before)) == 0);

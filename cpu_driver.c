@@ -128,9 +128,27 @@ cpu_select_and_issue(CPU *cpu)
     }
 }
 
+static uint8_t
+result_flags(int value)
+{
+    return value == 0 ? FLAG_Z : value < 0 ? FLAG_N : FLAG_P;
+}
+
 static void
 cpu_execute(CPU *cpu)
 {
+    cpu->next.fu_mul[1] = cpu->current.fu_mul[0];
+    const Uop *mul = &cpu->current.fu_mul[1];
+    if (mul->valid)
+    {
+        int value = (int)((int64_t)mul->src[0].value * mul->src[1].value);
+        cpu->next.bus[BUS_MUL] = (Bus){
+            .valid = true, .id = mul->id, .rob_index = mul->rob_index,
+            .dest_phys = mul->dest_phys, .dest_cc = mul->dest_cc,
+            .value = value, .flags = result_flags(value)
+        };
+    }
+
     const Uop *uop = &cpu->current.fu_int;
     if (!uop->valid)
     {
@@ -158,7 +176,7 @@ cpu_execute(CPU *cpu)
     uint8_t flags = 0;
     if (isa_sets_cc(opcode))
     {
-        flags = value == 0 ? FLAG_Z : value < 0 ? FLAG_N : FLAG_P;
+        flags = result_flags(value);
     }
     cpu->next.bus[BUS_INT] = (Bus){
         .valid = true, .id = uop->id, .rob_index = uop->rob_index,
@@ -187,7 +205,7 @@ static const char *const RS_FULL[NUM_FUS] = {
 static bool
 dispatch_supported(int opcode)
 {
-    return isa_fu(opcode) == FU_INT || opcode == OPCODE_HALT;
+    return isa_fu(opcode) == FU_INT || opcode == OPCODE_MUL || opcode == OPCODE_HALT;
 }
 
 const char *
@@ -288,12 +306,13 @@ cpu_dispatch(CPU *cpu)
 }
 
 static int
-int_source_count(int opcode)
+value_source_count(int opcode)
 {
     switch (opcode)
     {
         case OPCODE_ADD:
         case OPCODE_SUB:
+        case OPCODE_MUL:
         case OPCODE_AND:
         case OPCODE_OR:
         case OPCODE_XOR:
@@ -316,7 +335,7 @@ cpu_decode(CPU *cpu)
         return 0;
     }
     Uop uop = cpu->current.decode;
-    int sources = int_source_count(uop.instruction.opcode);
+    int sources = value_source_count(uop.instruction.opcode);
     for (int i = 0; i < sources; ++i)
     {
         int arch = i == 0 ? uop.instruction.rs1 : uop.instruction.rs2;
@@ -374,26 +393,45 @@ cpu_fetch(CPU *cpu)
     return 0;
 }
 
+static bool
+value_source_ready(const CPUState *state, int phys)
+{
+    if (state->uprf[phys].value_valid)
+    {
+        return true;
+    }
+    for (int b = 0; b < NUM_BUSES; ++b)
+    {
+        const Bus *bus = &state->bus[b];
+        if (bus->valid && bus->dest_phys == phys)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void
 cpu_update_operand_readiness(CPU *cpu)
 {
     CPUState *next = &cpu->next;
-    const Bus *announcement = &next->bus[BUS_INT];
     // include new dispatches and data delivered this cycle
-    for (int i = 0; i < INT_RS_SIZE; ++i)
+    for (int fu = 0; fu < NUM_FUS; ++fu)
     {
-        Uop *uop = &next->rs[FU_INT][i];
-        if (!uop->valid)
+        for (int i = 0; i < rs_capacity(fu); ++i)
         {
-            continue;
-        }
-        for (int j = 0; j < 3; ++j)
-        {
-            Src *src = &uop->src[j];
-            if (src->phys != NONE)
+            Uop *uop = &next->rs[fu][i];
+            if (!uop->valid)
             {
-                src->ready = next->uprf[src->phys].value_valid
-                          || (announcement->valid && announcement->dest_phys == src->phys);
+                continue;
+            }
+            for (int j = 0; j < 3; ++j)
+            {
+                Src *src = &uop->src[j];
+                if (src->phys != NONE)
+                {
+                    src->ready = value_source_ready(next, src->phys);
+                }
             }
         }
     }
@@ -445,16 +483,9 @@ cpu_step(CPU *cpu)
     }
     if (!next->halted)
     {
-        events->issued_id = next->fu_int.valid ? next->fu_int.id : 0;
-        events->executed_id = current->fu_int.valid ? current->fu_int.id : 0;
-        const Bus *bus = &current->bus[BUS_INT];
-        if (bus->valid)
-        {
-            events->written_id = bus->id;
-            events->written_physical = bus->dest_phys;
-            events->written_value = bus->value;
-            events->written_cc = bus->dest_cc;
-        }
+        events->issued_id[FU_INT] = next->fu_int.valid ? next->fu_int.id : 0;
+        events->issued_id[FU_MUL] = next->fu_mul[0].valid ? next->fu_mul[0].id : 0;
+        memcpy(events->writeback, current->bus, sizeof(events->writeback));
     }
     if (next->rob.tail != current->rob.tail)
     {
