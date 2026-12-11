@@ -68,10 +68,40 @@ test_addl_dependency(const char *program, bool stall_dispatch)
     cpu_stop(cpu);
 }
 
+static void
+test_int_dependencies(const char *program)
+{
+    CPU *cpu = cpu_init(program);
+    assert(cpu != NULL);
+    uint8_t compare_flags = 0;
+    for (int i = 0; i < 40 && !cpu->current.halted; ++i)
+    {
+        assert(cpu_step(cpu) >= 0);
+        if (cpu->last_events.committed_id == 9)
+        {
+            int cc = cpu->current.back_map[RAT_CC].physical;
+            compare_flags = cpu->current.ucprf[cc].flags;
+        }
+    }
+    assert(cpu->current.halted && cpu->current.retired == 11);
+    const int values[] = {6, 3, 9, 6, 2, 3, 5, -1};
+    for (int i = 0; i < 8; ++i)
+    {
+        RegisterMapping mapping = cpu->current.back_map[i + 1];
+        assert(mapping.valid && cpu->current.uprf[mapping.physical].value_valid);
+        assert(cpu->current.uprf[mapping.physical].value == values[i]);
+    }
+    assert(cpu->current.uprf_free.count == UPRF_SIZE - 8);
+    assert(cpu->current.ucprf_free.count == UCPRF_SIZE - 1);
+    int cc = cpu->current.back_map[RAT_CC].physical;
+    assert(compare_flags == FLAG_N && cpu->current.ucprf[cc].flags == FLAG_Z);
+    cpu_stop(cpu);
+}
+
 int
 main(int argc, char **argv)
 {
-    assert(argc == 3);
+    assert(argc == 4);
     CPU *cpu = cpu_init(argv[1]);
     assert(cpu != NULL);
     // MOVC R1,#3; MOVC R1,#5; HALT
@@ -179,5 +209,6 @@ main(int argc, char **argv)
     cpu_stop(cpu);
     test_addl_dependency(argv[2], false);
     test_addl_dependency(argv[2], true);
+    test_int_dependencies(argv[3]);
     return 0;
 }

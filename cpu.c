@@ -98,7 +98,7 @@ cpu_display(const CPU *cpu)
         printf("Committed: CC -> C%d (Z=%d N=%d P=%d)\n", cc.physical,
                !!(flags & FLAG_Z), !!(flags & FLAG_N), !!(flags & FLAG_P));
     }
-    puts("Only MOVC, ADDL, and HALT are implemented.");
+    puts("Only Int FU operations and HALT are implemented.");
 }
 
 void

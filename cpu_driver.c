@@ -115,10 +115,14 @@ cpu_select_and_issue(CPU *cpu)
         }
         Uop *issued = fu_input(&cpu->next, fu);
         *issued = rs[oldest];
-        if (issued->instruction.opcode == OPCODE_ADDL)
+        for (int i = 0; i < 3; ++i)
         {
-            // next PRF includes the result delivered earlier this cycle
-            issued->src[0].value = cpu->next.uprf[issued->src[0].phys].value;
+            Src *src = &issued->src[i];
+            if (src->phys != NONE)
+            {
+                // next PRF includes the results delivered earlier this cycle
+                src->value = cpu->next.uprf[src->phys].value;
+            }
         }
         cpu->next.rs[fu][oldest].valid = false;
     }
@@ -132,21 +136,28 @@ cpu_execute(CPU *cpu)
     {
         return;
     }
-    int value = uop->instruction.imm;
-    uint8_t flags = 0;
-    if (uop->instruction.opcode == OPCODE_ADDL)
+    int opcode = uop->instruction.opcode;
+    int left = uop->src[0].value;
+    int right = uop->src[1].value;
+    int imm = uop->instruction.imm;
+    int value;
+    switch (opcode)
     {
-        // wrap at the simulated 32-bit word width without signed C overflow
-        int64_t sum = (int64_t)uop->src[0].value + value;
-        if (sum > INT_MAX)
-        {
-            sum -= INT64_C(1) << 32;
-        }
-        else if (sum < INT_MIN)
-        {
-            sum += INT64_C(1) << 32;
-        }
-        value = (int)sum;
+        case OPCODE_MOVC: value = imm; break;
+        case OPCODE_ADD:  value = (int)((int64_t)left + right); break;
+        case OPCODE_ADDL: value = (int)((int64_t)left + imm); break;
+        case OPCODE_SUB:  value = (int)((int64_t)left - right); break;
+        case OPCODE_SUBL: value = (int)((int64_t)left - imm); break;
+        case OPCODE_AND:  value = left & right; break;
+        case OPCODE_OR:   value = left | right; break;
+        case OPCODE_XOR:  value = left ^ right; break;
+        case OPCODE_CMP:  value = (left > right) - (left < right); break;
+        case OPCODE_CML:  value = (left > imm) - (left < imm); break;
+        default: return;
+    }
+    uint8_t flags = 0;
+    if (isa_sets_cc(opcode))
+    {
         flags = value == 0 ? FLAG_Z : value < 0 ? FLAG_N : FLAG_P;
     }
     cpu->next.bus[BUS_INT] = (Bus){
@@ -176,7 +187,7 @@ static const char *const RS_FULL[NUM_FUS] = {
 static bool
 dispatch_supported(int opcode)
 {
-    return opcode == OPCODE_MOVC || opcode == OPCODE_ADDL || opcode == OPCODE_HALT;
+    return isa_fu(opcode) == FU_INT || opcode == OPCODE_HALT;
 }
 
 const char *
@@ -277,6 +288,27 @@ cpu_dispatch(CPU *cpu)
 }
 
 static int
+int_source_count(int opcode)
+{
+    switch (opcode)
+    {
+        case OPCODE_ADD:
+        case OPCODE_SUB:
+        case OPCODE_AND:
+        case OPCODE_OR:
+        case OPCODE_XOR:
+        case OPCODE_CMP:
+            return 2;
+        case OPCODE_ADDL:
+        case OPCODE_SUBL:
+        case OPCODE_CML:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int
 cpu_decode(CPU *cpu)
 {
     if (!cpu->current.decode.valid || cpu->next.dispatch.valid)
@@ -284,17 +316,19 @@ cpu_decode(CPU *cpu)
         return 0;
     }
     Uop uop = cpu->current.decode;
-    if (uop.instruction.opcode == OPCODE_ADDL)
+    int sources = int_source_count(uop.instruction.opcode);
+    for (int i = 0; i < sources; ++i)
     {
-        int arch = uop.instruction.rs1;
+        int arch = i == 0 ? uop.instruction.rs1 : uop.instruction.rs2;
         // an older dispatch can update the front map in this cycle
         RegisterMapping mapping = cpu->next.front_map[arch];
         if (!mapping.valid)
         {
-            fprintf(stderr, "ADDL at PC %d requires a mapped source R%d.\n", uop.pc, arch);
+            fprintf(stderr, "%s at PC %d requires a mapped source R%d.\n",
+                    uop.instruction.opcode_str, uop.pc, arch);
             return -1;
         }
-        uop.src[0] = (Src){ .arch = arch, .phys = mapping.physical };
+        uop.src[i] = (Src){ .arch = arch, .phys = mapping.physical };
     }
     cpu->next.dispatch = uop;
     cpu->next.decode.valid = false;
@@ -349,11 +383,18 @@ cpu_update_operand_readiness(CPU *cpu)
     for (int i = 0; i < INT_RS_SIZE; ++i)
     {
         Uop *uop = &next->rs[FU_INT][i];
-        if (uop->valid && uop->instruction.opcode == OPCODE_ADDL)
+        if (!uop->valid)
         {
-            Src *src = &uop->src[0];
-            src->ready = next->uprf[src->phys].value_valid
-                      || (announcement->valid && announcement->dest_phys == src->phys);
+            continue;
+        }
+        for (int j = 0; j < 3; ++j)
+        {
+            Src *src = &uop->src[j];
+            if (src->phys != NONE)
+            {
+                src->ready = next->uprf[src->phys].value_valid
+                          || (announcement->valid && announcement->dest_phys == src->phys);
+            }
         }
     }
 }
@@ -412,6 +453,7 @@ cpu_step(CPU *cpu)
             events->written_id = bus->id;
             events->written_physical = bus->dest_phys;
             events->written_value = bus->value;
+            events->written_cc = bus->dest_cc;
         }
     }
     if (next->rob.tail != current->rob.tail)

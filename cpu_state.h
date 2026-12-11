@@ -271,6 +271,7 @@ typedef struct FrontendEvents
     uint64_t written_id;
     int written_physical;
     int written_value;
+    int written_cc;
     uint64_t fetched_id;
     uint64_t decoded_id;
     uint64_t dispatched_id;

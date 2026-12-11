@@ -7,40 +7,35 @@
 enum { VIEW_WIDTH = 96, FRONT_WIDTH = 16, PATH_WIDTH = 40 };
 
 static void
-print_instruction(const Uop *latch)
+format_instruction(char *buffer, size_t size, const Instruction *ins)
 {
-    if (!latch->valid)
-    {
-        return;
-    }
-    const Instruction *ins = &latch->instruction;
-    printf("     #%-6" PRIu64 " %-5d %s", latch->id, latch->pc, ins->opcode_str);
+    const char *op = ins->opcode_str;
     switch (ins->opcode)
     {
         case OPCODE_MOVC:
-            printf(" R%d,#%d", ins->rd, ins->imm);
+            snprintf(buffer, size, "%s R%d,#%d", op, ins->rd, ins->imm);
             break;
         case OPCODE_LOAD:
         case OPCODE_ADDL:
         case OPCODE_SUBL:
         case OPCODE_JALR:
-            printf(" R%d,R%d,#%d", ins->rd, ins->rs1, ins->imm);
+            snprintf(buffer, size, "%s R%d,R%d,#%d", op, ins->rd, ins->rs1, ins->imm);
             break;
         case OPCODE_STORE:
-            printf(" R%d,R%d,#%d", ins->rs1, ins->rs2, ins->imm);
+            snprintf(buffer, size, "%s R%d,R%d,#%d", op, ins->rs1, ins->rs2, ins->imm);
             break;
         case OPCODE_STR:
-            printf(" R%d,R%d,R%d", ins->rs1, ins->rs2, ins->rs3);
+            snprintf(buffer, size, "%s R%d,R%d,R%d", op, ins->rs1, ins->rs2, ins->rs3);
             break;
         case OPCODE_CMP:
-            printf(" R%d,R%d", ins->rs1, ins->rs2);
+            snprintf(buffer, size, "%s R%d,R%d", op, ins->rs1, ins->rs2);
             break;
         case OPCODE_CML:
         case OPCODE_JUMP:
-            printf(" R%d,#%d", ins->rs1, ins->imm);
+            snprintf(buffer, size, "%s R%d,#%d", op, ins->rs1, ins->imm);
             break;
         case OPCODE_RET:
-            printf(" R%d", ins->rs1);
+            snprintf(buffer, size, "%s R%d", op, ins->rs1);
             break;
         case OPCODE_BZ:
         case OPCODE_BNZ:
@@ -49,16 +44,27 @@ print_instruction(const Uop *latch)
         case OPCODE_BNN:
         case OPCODE_BP:
         case OPCODE_BNP:
-            printf(" #%d", ins->imm);
+            snprintf(buffer, size, "%s #%d", op, ins->imm);
             break;
         case OPCODE_NOP:
         case OPCODE_HALT:
+            snprintf(buffer, size, "%s", op);
             break;
         default:
-            printf(" R%d,R%d,R%d", ins->rd, ins->rs1, ins->rs2);
+            snprintf(buffer, size, "%s R%d,R%d,R%d", op, ins->rd, ins->rs1, ins->rs2);
             break;
     }
-    putchar('\n');
+}
+
+static void
+print_instruction(const Uop *latch)
+{
+    if (latch->valid)
+    {
+        char instruction[160];
+        format_instruction(instruction, sizeof(instruction), &latch->instruction);
+        printf("     #%-6" PRIu64 " %-5d %s\n", latch->id, latch->pc, instruction);
+    }
 }
 
 static void
@@ -119,8 +125,16 @@ cpu_pipeline(const CPU *cpu)
     }
     if (events->written_id)
     {
-        printf("%s#%" PRIu64 " writes back (P%d=%d)", printed ? ", " : "",
-               events->written_id, events->written_physical, events->written_value);
+        printf("%s#%" PRIu64 " writes back (", printed ? ", " : "", events->written_id);
+        if (events->written_physical != NONE)
+        {
+            printf("P%d=%d", events->written_physical, events->written_value);
+        }
+        if (events->written_cc != NONE)
+        {
+            printf("%sC%d", events->written_physical != NONE ? ", " : "", events->written_cc);
+        }
+        putchar(')');
         printed = 1;
     }
     if (events->issued_id)
@@ -130,8 +144,17 @@ cpu_pipeline(const CPU *cpu)
     }
     if (events->executed_id)
     {
-        printf("%s#%" PRIu64 " executes (tag P%d)", printed ? ", " : "",
-               events->executed_id, state->bus[BUS_INT].dest_phys);
+        const Bus *bus = &state->bus[BUS_INT];
+        printf("%s#%" PRIu64 " executes (tag ", printed ? ", " : "", events->executed_id);
+        if (bus->dest_phys != NONE)
+        {
+            printf("P%d", bus->dest_phys);
+        }
+        if (bus->dest_cc != NONE)
+        {
+            printf("%sC%d", bus->dest_phys != NONE ? ", " : "", bus->dest_cc);
+        }
+        putchar(')');
         printed = 1;
     }
     if (events->dispatched_id)
@@ -245,28 +268,22 @@ cpu_pipeline(const CPU *cpu)
     for (int i = 0; i < state->rob.count; ++i)
     {
         const ROBEntry *entry = &state->rob.entry[(state->rob.head + i) % ROB_SIZE];
-        char instruction[64], destination[32], id[32];
+        char instruction[160], destination[32], id[32];
         snprintf(id, sizeof(id), "#%" PRIu64, entry->id);
+        format_instruction(instruction, sizeof(instruction), &entry->instruction);
+        size_t used = 0;
         if (entry->arch_dest != NONE)
         {
-            const Instruction *ins = &entry->instruction;
-            if (ins->opcode == OPCODE_ADDL)
-            {
-                snprintf(instruction, sizeof(instruction), "ADDL R%d,R%d,#%d",
-                         ins->rd, ins->rs1, ins->imm);
-                snprintf(destination, sizeof(destination), "R%d->P%d CC->C%d",
-                         entry->arch_dest, entry->dest_phys, entry->dest_cc);
-            }
-            else
-            {
-                snprintf(instruction, sizeof(instruction), "MOVC R%d,#%d", ins->rd, ins->imm);
-                snprintf(destination, sizeof(destination), "R%d->P%d",
-                         entry->arch_dest, entry->dest_phys);
-            }
+            used = (size_t)snprintf(destination, sizeof(destination), "R%d->P%d",
+                                    entry->arch_dest, entry->dest_phys);
         }
-        else
+        if (entry->dest_cc != NONE)
         {
-            snprintf(instruction, sizeof(instruction), "%s", entry->instruction.opcode_str);
+            snprintf(destination + used, sizeof(destination) - used, "%sCC->C%d",
+                     used ? " " : "", entry->dest_cc);
+        }
+        else if (!used)
+        {
             snprintf(destination, sizeof(destination), "-");
         }
         const char *status = entry->complete ? "done" : "waiting";
@@ -295,5 +312,5 @@ cpu_pipeline(const CPU *cpu)
     print_instruction(&state->decode);
     puts("\nBoxes: next-cycle occupants; events/BUS: traffic during the completed cycle.");
     puts("BUS T=tag, D=data; RS R=ready, W=waiting; -=empty; n/a=unimplemented.");
-    puts("MOVC, ADDL, and HALT are implemented; other opcodes are unimplemented.");
+    puts("Only Int FU operations and HALT are implemented.");
 }
