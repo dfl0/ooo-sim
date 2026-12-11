@@ -113,7 +113,13 @@ cpu_select_and_issue(CPU *cpu)
         {
             continue;
         }
-        *fu_input(&cpu->next, fu) = rs[oldest];
+        Uop *issued = fu_input(&cpu->next, fu);
+        *issued = rs[oldest];
+        if (issued->instruction.opcode == OPCODE_ADDL)
+        {
+            // next PRF includes the result delivered earlier this cycle
+            issued->src[0].value = cpu->next.uprf[issued->src[0].phys].value;
+        }
         cpu->next.rs[fu][oldest].valid = false;
     }
 }
@@ -126,11 +132,27 @@ cpu_execute(CPU *cpu)
     {
         return;
     }
-    // MOVC produces its literal; data arrives one cycle after the tag announcement
+    int value = uop->instruction.imm;
+    uint8_t flags = 0;
+    if (uop->instruction.opcode == OPCODE_ADDL)
+    {
+        // wrap at the simulated 32-bit word width without signed C overflow
+        int64_t sum = (int64_t)uop->src[0].value + value;
+        if (sum > INT_MAX)
+        {
+            sum -= INT64_C(1) << 32;
+        }
+        else if (sum < INT_MIN)
+        {
+            sum += INT64_C(1) << 32;
+        }
+        value = (int)sum;
+        flags = value == 0 ? FLAG_Z : value < 0 ? FLAG_N : FLAG_P;
+    }
     cpu->next.bus[BUS_INT] = (Bus){
         .valid = true, .id = uop->id, .rob_index = uop->rob_index,
         .dest_phys = uop->dest_phys, .dest_cc = uop->dest_cc,
-        .value = uop->instruction.imm
+        .value = value, .flags = flags
     };
 }
 
@@ -151,6 +173,12 @@ static const char *const RS_FULL[NUM_FUS] = {
     "Int RS full", "MUL RS full", "LD/ST RS full", "Branch RS full"
 };
 
+static bool
+dispatch_supported(int opcode)
+{
+    return opcode == OPCODE_MOVC || opcode == OPCODE_ADDL || opcode == OPCODE_HALT;
+}
+
 const char *
 cpu_dispatch_block_reason(const CPU *cpu)
 {
@@ -160,7 +188,7 @@ cpu_dispatch_block_reason(const CPU *cpu)
         return NULL;
     }
     int opcode = state->dispatch.instruction.opcode;
-    if (opcode != OPCODE_MOVC && opcode != OPCODE_HALT)
+    if (!dispatch_supported(opcode))
     {
         return "unsupported opcode";
     }
@@ -193,7 +221,7 @@ cpu_dispatch(CPU *cpu)
         return 0;
     }
     int opcode = input->instruction.opcode;
-    if (opcode != OPCODE_MOVC && opcode != OPCODE_HALT)
+    if (!dispatch_supported(opcode))
     {
         fprintf(stderr, "Dispatch is not implemented for %s; state is unchanged.\n",
                 input->instruction.opcode_str);
@@ -227,6 +255,15 @@ cpu_dispatch(CPU *cpu)
         entry.arch_dest = uop.instruction.rd;
         entry.dest_phys = uop.dest_phys;
     }
+    if (isa_sets_cc(opcode))
+    {
+        uop.dest_cc = freelist_alloc(&next->ucprf_free);
+        next->ucprf[uop.dest_cc].valid = false;
+        next->front_map[RAT_CC] = (RegisterMapping){
+            .valid = true, .physical = uop.dest_cc
+        };
+        entry.dest_cc = uop.dest_cc;
+    }
     if (fu != FU_NONE)
     {
         // a slot freed by issue this cycle is reusable only next cycle
@@ -239,20 +276,33 @@ cpu_dispatch(CPU *cpu)
     return 0;
 }
 
-static void
+static int
 cpu_decode(CPU *cpu)
 {
     if (!cpu->current.decode.valid || cpu->next.dispatch.valid)
     {
-        return;
+        return 0;
     }
-    // parsing already decoded operands; renaming/resource checks are not implemented
-    cpu->next.dispatch = cpu->current.decode;
+    Uop uop = cpu->current.decode;
+    if (uop.instruction.opcode == OPCODE_ADDL)
+    {
+        int arch = uop.instruction.rs1;
+        // an older dispatch can update the front map in this cycle
+        RegisterMapping mapping = cpu->next.front_map[arch];
+        if (!mapping.valid)
+        {
+            fprintf(stderr, "ADDL at PC %d requires a mapped source R%d.\n", uop.pc, arch);
+            return -1;
+        }
+        uop.src[0] = (Src){ .arch = arch, .phys = mapping.physical };
+    }
+    cpu->next.dispatch = uop;
     cpu->next.decode.valid = false;
     if (cpu->current.decode.instruction.opcode == OPCODE_HALT)
     {
         cpu->next.fetch_stopped = true;
     }
+    return 0;
 }
 
 static int
@@ -293,7 +343,19 @@ cpu_fetch(CPU *cpu)
 static void
 cpu_update_operand_readiness(CPU *cpu)
 {
-    (void)cpu;
+    CPUState *next = &cpu->next;
+    const Bus *announcement = &next->bus[BUS_INT];
+    // include new dispatches and data delivered this cycle
+    for (int i = 0; i < INT_RS_SIZE; ++i)
+    {
+        Uop *uop = &next->rs[FU_INT][i];
+        if (uop->valid && uop->instruction.opcode == OPCODE_ADDL)
+        {
+            Src *src = &uop->src[0];
+            src->ready = next->uprf[src->phys].value_valid
+                      || (announcement->valid && announcement->dest_phys == src->phys);
+        }
+    }
 }
 
 int
@@ -324,8 +386,7 @@ cpu_step(CPU *cpu)
             cpu->next = cpu->current;
             return -1;
         }
-        cpu_decode(cpu);
-        if (cpu_fetch(cpu) != 0)
+        if (cpu_decode(cpu) != 0 || cpu_fetch(cpu) != 0)
         {
             cpu->next = cpu->current;
             return -1;

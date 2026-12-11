@@ -240,7 +240,7 @@ cpu_pipeline(const CPU *cpu)
     puts(occupied ? "" : " -");
 
     printf("\nROB  %d/%d\n", state->rob.count, ROB_SIZE);
-    printf("     %-7s %-5s %-24s %-21s %s\n", "id", "pc", "instruction",
+    printf("     %-7s %-5s %-25s %-21s %s\n", "id", "pc", "instruction",
            "destinations", "status");
     for (int i = 0; i < state->rob.count; ++i)
     {
@@ -249,10 +249,20 @@ cpu_pipeline(const CPU *cpu)
         snprintf(id, sizeof(id), "#%" PRIu64, entry->id);
         if (entry->arch_dest != NONE)
         {
-            snprintf(instruction, sizeof(instruction), "MOVC R%d,#%d",
-                     entry->instruction.rd, entry->instruction.imm);
-            snprintf(destination, sizeof(destination), "R%d->P%d",
-                     entry->arch_dest, entry->dest_phys);
+            const Instruction *ins = &entry->instruction;
+            if (ins->opcode == OPCODE_ADDL)
+            {
+                snprintf(instruction, sizeof(instruction), "ADDL R%d,R%d,#%d",
+                         ins->rd, ins->rs1, ins->imm);
+                snprintf(destination, sizeof(destination), "R%d->P%d CC->C%d",
+                         entry->arch_dest, entry->dest_phys, entry->dest_cc);
+            }
+            else
+            {
+                snprintf(instruction, sizeof(instruction), "MOVC R%d,#%d", ins->rd, ins->imm);
+                snprintf(destination, sizeof(destination), "R%d->P%d",
+                         entry->arch_dest, entry->dest_phys);
+            }
         }
         else
         {
@@ -268,7 +278,7 @@ cpu_pipeline(const CPU *cpu)
         {
             status = "data pending";
         }
-        printf("     %-7s %-5d %-24s %-21s %-12s%s\n", id, entry->pc,
+        printf("     %-7s %-5d %-25s %-21s %-12s%s\n", id, entry->pc,
                instruction, destination, status,
                i == 0 ? " <- head" : "");
     }
@@ -285,5 +295,5 @@ cpu_pipeline(const CPU *cpu)
     print_instruction(&state->decode);
     puts("\nBoxes: next-cycle occupants; events/BUS: traffic during the completed cycle.");
     puts("BUS T=tag, D=data; RS R=ready, W=waiting; -=empty; n/a=unimplemented.");
-    puts("D/R1 decodes only; MOVC/HALT execute and retire; other opcodes are unimplemented.");
+    puts("MOVC, ADDL, and HALT are implemented; other opcodes are unimplemented.");
 }

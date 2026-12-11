@@ -14,10 +14,64 @@ latch(uint64_t id, int pc, Instruction instruction)
     return uop;
 }
 
+static void
+test_addl_dependency(const char *program, bool stall_dispatch)
+{
+    CPU *cpu = cpu_init(program);
+    assert(cpu != NULL);
+    for (int cycle = 1; cycle <= 3; ++cycle)
+    {
+        assert(cpu_step(cpu) == 0);
+    }
+    assert(cpu->current.dispatch.src[0].phys == cpu->current.front_map[1].physical);
+    assert(cpu->current.front_map[1].valid && !cpu->current.back_map[1].valid);
+
+    if (stall_dispatch)
+    {
+        // miss the early tag by holding dispatch until the data arrives
+        cpu->current.ucprf_free.count = 0;
+        for (int cycle = 4; cycle <= 5; ++cycle)
+        {
+            assert(cpu_step(cpu) == 0);
+            assert(strcmp(cpu->last_events.dispatch_stall, "no free CC register") == 0);
+            assert(!cpu->current.front_map[2].valid && !cpu->current.front_map[RAT_CC].valid);
+            assert(cpu->current.uprf_free.count == UPRF_SIZE - 1);
+        }
+        cpu->current.ucprf_free.count = UCPRF_SIZE;
+    }
+    assert(cpu_step(cpu) == 0);
+    assert(cpu->last_events.dispatched_id == 2 && cpu->last_events.issued_id != 2);
+    RegisterMapping cc = cpu->current.front_map[RAT_CC];
+    assert(cc.valid && !cpu->current.ucprf[cc.physical].valid);
+    assert(!cpu->current.back_map[RAT_CC].valid);
+    if (!stall_dispatch)
+    {
+        assert(cpu_step(cpu) == 0);
+        assert(cpu->last_events.executed_id == 1 && cpu->last_events.issued_id == 0);
+        assert(!cpu->current.uprf[cpu->current.front_map[1].physical].value_valid);
+    }
+    assert(cpu_step(cpu) == 0);
+    assert(cpu->current.clock == (stall_dispatch ? 7 : 6));
+    assert(cpu->last_events.issued_id == 2 && cpu->current.fu_int.src[0].value == 3);
+    assert(cpu_step(cpu) == 0 && cpu->last_events.executed_id == 2);
+    assert(!cpu->current.ucprf[cc.physical].valid);
+    assert(cpu_step(cpu) == 0 && cpu->last_events.written_id == 2);
+    assert(cpu->current.ucprf[cc.physical].valid);
+    assert(!cpu->current.back_map[2].valid && !cpu->current.back_map[RAT_CC].valid);
+    assert(cpu_step(cpu) == 0 && cpu->last_events.committed_id == 2);
+    assert(cpu->current.back_map[RAT_CC].physical == cc.physical);
+    assert(cpu->current.ucprf[cc.physical].flags == FLAG_P);
+    RegisterMapping result = cpu->current.back_map[2];
+    assert(result.valid && cpu->current.uprf[result.physical].value == 7);
+    assert(cpu_step(cpu) == 1 && cpu->last_events.committed_id == 3);
+    assert(cpu->current.clock == (stall_dispatch ? 11 : 10));
+    cpu_stop(cpu);
+}
+
 int
 main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 3);
     CPU *cpu = cpu_init(argv[1]);
     assert(cpu != NULL);
     // MOVC R1,#3; MOVC R1,#5; HALT
@@ -123,5 +177,7 @@ main(int argc, char **argv)
     assert(cpu->current.retired == 0 && !cpu->current.halted);
     assert(cpu->current.memory[5] == 42); // Initialize keeps data memory
     cpu_stop(cpu);
+    test_addl_dependency(argv[2], false);
+    test_addl_dependency(argv[2], true);
     return 0;
 }

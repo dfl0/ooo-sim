@@ -57,7 +57,7 @@ enum { FLAG_Z = 0x1, FLAG_N = 0x2, FLAG_P = 0x4 };
 typedef struct Src
 {
     int arch;
-    int phys; // NONE: never written since reset, reads 0
+    int phys; // NONE: no physical mapping
     bool ready;
     int value;
 } Src;

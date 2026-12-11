@@ -25,7 +25,7 @@ tests/test_%: tests/test_%.c cpu.o cpu_driver.o cpu_view.o file_parser.o isa.o c
 
 test: $(TESTS)
 	./tests/test_dispatch tests/programs/movc_rewrite.asm
-	./tests/test_execution tests/programs/movc_rewrite.asm
+	./tests/test_execution tests/programs/movc_rewrite.asm tests/programs/addl_dependency.asm
 	./tests/test_parser tests/programs/all_opcodes.asm
 
 clean:

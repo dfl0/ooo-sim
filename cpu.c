@@ -66,11 +66,11 @@ display_latch(const char *name, const Uop *latch)
 void
 cpu_display(const CPU *cpu)
 {
-    printf("MOVC/HALT: cycle=%d next PC=%d fetch stopped=%d halted=%d\n",
+    printf("cycle=%d next PC=%d fetch stopped=%d halted=%d\n",
            cpu->current.clock, cpu->current.pc,
            cpu->current.fetch_stopped, cpu->current.halted);
     display_latch("Decode input", &cpu->current.decode);
-    display_latch("Pending dispatch (not renamed)", &cpu->current.dispatch);
+    display_latch("Pending dispatch", &cpu->current.dispatch);
     printf("ROB: %d/%d; Int RS: %d/%d; free value registers: %d/%d\n",
            cpu->current.rob.count, ROB_SIZE, rs_count(&cpu->current, FU_INT),
            INT_RS_SIZE, cpu->current.uprf_free.count, UPRF_SIZE);
@@ -91,7 +91,14 @@ cpu_display(const CPU *cpu)
                    cpu->current.uprf[physical].value);
         }
     }
-    puts("Only MOVC/HALT execute; memory and other opcodes are unimplemented.");
+    RegisterMapping cc = cpu->current.back_map[RAT_CC];
+    if (cc.valid)
+    {
+        uint8_t flags = cpu->current.ucprf[cc.physical].flags;
+        printf("Committed: CC -> C%d (Z=%d N=%d P=%d)\n", cc.physical,
+               !!(flags & FLAG_Z), !!(flags & FLAG_N), !!(flags & FLAG_P));
+    }
+    puts("Only MOVC, ADDL, and HALT are implemented.");
 }
 
 void
