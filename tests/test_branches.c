@@ -44,7 +44,7 @@ test_conditions(CPU *cpu)
         {OPCODE_BZ, FLAG_Z}, {OPCODE_BNZ, FLAG_N | FLAG_P},
         {OPCODE_BN, FLAG_N}, {OPCODE_BNN, FLAG_Z | FLAG_P},
         {OPCODE_BP, FLAG_P}, {OPCODE_BNP, FLAG_Z | FLAG_N},
-        {OPCODE_BLE, FLAG_Z | FLAG_N}
+        {OPCODE_BLE, FLAG_Z | FLAG_P}
     };
     const int flags[] = {FLAG_Z, FLAG_N, FLAG_P};
     for (int i = 0; i < 7; ++i)

@@ -239,7 +239,7 @@ branch_taken(int opcode, int flags)
         case OPCODE_BNZ:
             return !(flags & FLAG_Z);
         case OPCODE_BLE:
-            return flags & (FLAG_N | FLAG_Z);
+            return flags & (FLAG_P | FLAG_Z);
         case OPCODE_BN:
             return flags & FLAG_N;
         case OPCODE_BNN:
