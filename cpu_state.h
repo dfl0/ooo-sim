@@ -62,6 +62,13 @@ typedef struct Src
     int value;
 } Src;
 
+typedef struct Ras
+{
+    int addr[RAS_SIZE];
+    int tos; // next free slot
+    int count;
+} Ras;
+
 typedef struct Uop
 {
     bool valid;
@@ -78,9 +85,8 @@ typedef struct Uop
     int lsq_index;
     int checkpoint;
 
-    bool pred_taken;
-    int pred_next_pc;
-    bool btb_hit;
+    int pred_next_pc; // NONE: fetch waits for the target
+    Ras ras; // as fetch left it, for the checkpoint
 
     int result;
     uint8_t flags;
@@ -191,19 +197,13 @@ typedef struct BtbEntry
     int pc;
     int target;
     int counter; // 0..3, >= 2 predicts taken
-    uint64_t last_use;
+    uint64_t last_use; // the least recently resolved branch is replaced
 } BtbEntry;
-
-typedef struct Ras
-{
-    int addr[RAS_SIZE];
-    int tos;
-    int count;
-} Ras;
 
 typedef struct BisEntry
 {
-    bool valid;
+    bool valid; // false once resolved
+    uint64_t id;
     int rob_index;
     int checkpoint;
 } BisEntry;
@@ -226,7 +226,7 @@ typedef struct Checkpoint
     uint64_t uprf_free_allocs;
     int ucprf_free_head;
     uint64_t ucprf_free_allocs;
-    int bis_tail, bis_count;
+    int bis_head, bis_tail; // not restored: the flush drops younger entries
     Ras ras;
 } Checkpoint;
 
@@ -376,5 +376,13 @@ int state_checkpoint_save(CPUState *state, uint64_t branch_id);
 void state_checkpoint_restore(CPUState *state, int checkpoint);
 void state_checkpoint_release(CPUState *state, int checkpoint);
 void state_flush_after(CPUState *state, uint64_t id);
+
+void ras_push(Ras *ras, int addr);
+int ras_pop(Ras *ras);
+int btb_find(const BtbEntry *btb, int pc);
+void btb_update(CPUState *state, int pc, int target, bool taken);
+
+void bis_push(Bis *bis, const Uop *uop);
+void bis_resolve(Bis *bis, uint64_t id);
 
 #endif

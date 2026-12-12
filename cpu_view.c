@@ -298,7 +298,7 @@ cpu_pipeline(const CPU *cpu)
     putchar('\n');
     if (state->redirect.valid)
     {
-        printf("mispredict: flush after #%" PRIu64, state->redirect.flush_after_id);
+        printf("redirect: flush after #%" PRIu64, state->redirect.flush_after_id);
         if (state->redirect.target_pc != NONE)
         {
             printf(", fetch from PC=%d", state->redirect.target_pc);

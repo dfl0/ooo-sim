@@ -28,6 +28,8 @@ state_checkpoint_save(CPUState *state, uint64_t branch_id)
         cp->uprf_free_allocs = state->uprf_free.allocs;
         cp->ucprf_free_head = state->ucprf_free.head;
         cp->ucprf_free_allocs = state->ucprf_free.allocs;
+        cp->bis_head = state->bis.head;
+        cp->bis_tail = state->bis.tail;
         return i;
     }
     return NONE;
@@ -38,6 +40,7 @@ state_checkpoint_restore(CPUState *state, int checkpoint)
 {
     const Checkpoint *cp = &state->checkpoint[checkpoint];
     memcpy(state->front_map, cp->front_map, sizeof(state->front_map));
+    state->ras = cp->ras;
     freelist_rewind(&state->uprf_free, cp->uprf_free_head, cp->uprf_free_allocs);
     freelist_rewind(&state->ucprf_free, cp->ucprf_free_head, cp->ucprf_free_allocs);
 }
@@ -105,11 +108,51 @@ state_flush_after(CPUState *state, uint64_t id)
         state->lsq.tail = last;
         state->lsq.count--;
     }
+    while (state->bis.count > 0)
+    {
+        int last = (state->bis.tail + BIS_SIZE - 1) % BIS_SIZE;
+        if (state->bis.entry[last].id <= id)
+        {
+            break;
+        }
+        state->bis.entry[last].valid = false;
+        state->bis.tail = last;
+        state->bis.count--;
+    }
     for (int i = 0; i < CHECKPOINT_SIZE; ++i)
     {
         if (state->checkpoint[i].valid && state->checkpoint[i].owner_id > id)
         {
             state->checkpoint[i].valid = false;
         }
+    }
+}
+
+void
+bis_push(Bis *bis, const Uop *uop)
+{
+    bis->entry[bis->tail] = (BisEntry){
+        .valid = true, .id = uop->id,
+        .rob_index = uop->rob_index, .checkpoint = uop->checkpoint
+    };
+    bis->tail = (bis->tail + 1) % BIS_SIZE;
+    bis->count++;
+}
+
+void
+bis_resolve(Bis *bis, uint64_t id)
+{
+    for (int i = 0; i < BIS_SIZE; ++i)
+    {
+        if (bis->entry[i].id == id)
+        {
+            bis->entry[i].valid = false;
+        }
+    }
+    // entries leave in order, once every older branch has resolved
+    while (bis->count > 0 && !bis->entry[bis->head].valid)
+    {
+        bis->head = (bis->head + 1) % BIS_SIZE;
+        bis->count--;
     }
 }

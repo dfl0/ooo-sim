@@ -253,6 +253,13 @@ branch_taken(int opcode, int flags)
     }
 }
 
+static bool
+valid_target(const CPU *cpu, int64_t target)
+{
+    int64_t code_end = CODE_BASE + 4 * (int64_t)cpu->code_memory_size;
+    return target >= CODE_BASE && target <= code_end && target % 4 == 0;
+}
+
 static void
 cpu_resolve_branch(CPU *cpu)
 {
@@ -270,19 +277,29 @@ cpu_resolve_branch(CPU *cpu)
         .value = uop->pc + 4
     };
 
-    int64_t target = (int64_t)uop->pc + 4;
-    if (branch_taken(opcode, uop->cc_src.value))
+    bool conditional = isa_is_cond_branch(opcode);
+    bool taken = branch_taken(opcode, uop->cc_src.value);
+    int base = conditional ? uop->pc : uop->src[0].value;
+    int64_t target = (int64_t)base + uop->instruction.imm;
+    if (conditional)
     {
-        int base = isa_is_cond_branch(opcode) ? uop->pc : uop->src[0].value;
-        target = (int64_t)base + uop->instruction.imm;
+        bis_resolve(&next->bis, uop->id);
+        // a bad target must never be predicted
+        if (valid_target(cpu, target))
+        {
+            btb_update(next, uop->pc, (int)target, taken);
+        }
+    }
+    if (!taken)
+    {
+        target = (int64_t)uop->pc + 4;
     }
     // jumps and calls always flush
     if (target == uop->pred_next_pc && opcode != OPCODE_JUMP && opcode != OPCODE_JALR)
     {
         return;
     }
-    int64_t code_end = CODE_BASE + 4 * (int64_t)cpu->code_memory_size;
-    if (target < CODE_BASE || target > code_end || target % 4 != 0)
+    if (!valid_target(cpu, target))
     {
         next->rob.entry[uop->rob_index].exception = EXC_BRANCH_TARGET;
         next->rob.entry[uop->rob_index].exception_value = target;
@@ -290,7 +307,8 @@ cpu_resolve_branch(CPU *cpu)
     }
     next->redirect = (Redirect){
         .valid = true, .target_pc = (int)target, .flush_after_id = uop->id,
-        .checkpoint = uop->checkpoint, .push_ras = NONE
+        .checkpoint = uop->checkpoint,
+        .push_ras = opcode == OPCODE_JALR ? uop->pc + 4 : NONE
     };
 }
 
@@ -305,6 +323,10 @@ cpu_recover(CPU *cpu)
     }
     state_flush_after(next, redirect->flush_after_id);
     state_checkpoint_restore(next, redirect->checkpoint);
+    if (redirect->push_ras != NONE)
+    {
+        ras_push(&next->ras, redirect->push_ras);
+    }
     // a wrong-path HALT may have stopped fetch
     next->fetch_stopped = redirect->target_pc == NONE;
     if (!next->fetch_stopped)
@@ -382,6 +404,10 @@ cpu_dispatch_block_reason(const CPU *cpu)
     if (fu == FU_LSU && state->lsq.count == LSQ_SIZE)
     {
         return "LSQ full";
+    }
+    if (isa_is_cond_branch(opcode) && state->bis.count == BIS_SIZE)
+    {
+        return "BIS full";
     }
     if (isa_has_dest(opcode) && state->uprf_free.count == 0)
     {
@@ -481,6 +507,11 @@ cpu_dispatch(CPU *cpu)
         // after JALR's own destination is renamed, so a restore keeps it
         uop.checkpoint = state_checkpoint_save(next, uop.id);
         entry.checkpoint = uop.checkpoint;
+        next->checkpoint[uop.checkpoint].ras = uop.ras;
+    }
+    if (isa_is_cond_branch(opcode))
+    {
+        bis_push(&next->bis, &uop);
     }
     if (fu != FU_NONE)
     {
@@ -559,6 +590,23 @@ cpu_decode(CPU *cpu)
 }
 
 static int
+predict_next_pc(CPU *cpu, const Uop *uop)
+{
+    if (uop->instruction.opcode == OPCODE_RET)
+    {
+        return ras_pop(&cpu->next.ras);
+    }
+    // only conditional branches have BTB entries
+    const BtbEntry *btb = cpu->current.btb;
+    int i = btb_find(btb, uop->pc);
+    if (i != NONE && btb[i].counter >= 2)
+    {
+        return btb[i].target;
+    }
+    return uop->pc + 4;
+}
+
+static int
 cpu_fetch(CPU *cpu)
 {
     if (cpu->next.fetch_stopped || cpu->next.decode.valid)
@@ -587,9 +635,15 @@ cpu_fetch(CPU *cpu)
     uop.id = cpu->current.next_instruction_id;
     uop.pc = pc;
     uop.instruction = cpu->code_memory[index];
-    uop.pred_next_pc = pc + 4; // always predicts not taken for now
+    uop.pred_next_pc = predict_next_pc(cpu, &uop);
+    uop.ras = cpu->next.ras;
     cpu->next.decode = uop;
-    cpu->next.pc = pc + 4;
+    cpu->next.pc = uop.pred_next_pc;
+    if (uop.pred_next_pc == NONE)
+    {
+        cpu->next.pc = pc + 4;
+        cpu->next.fetch_stopped = true;
+    }
     cpu->next.next_instruction_id++;
     return 0;
 }
@@ -719,7 +773,8 @@ cpu_step(CPU *cpu)
     {
         events->fetched_id = next->decode.id;
     }
-    events->stopped_fetch = !current->fetch_stopped && next->fetch_stopped;
+    events->stopped_fetch = events->decoded_id
+                            && current->decode.instruction.opcode == OPCODE_HALT;
     // flush last, so the events still show what the wrong path did this cycle
     cpu_recover(cpu);
     cpu->next.clock = current->clock + 1;
