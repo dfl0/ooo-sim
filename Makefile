@@ -24,7 +24,7 @@ tests/test_%: tests/test_%.c cpu.o cpu_driver.o cpu_view.o file_parser.o isa.o c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I. $(LDFLAGS) -o $@ $< cpu.o cpu_driver.o cpu_view.o file_parser.o isa.o $(LDLIBS)
 
 test: $(TESTS)
-	./tests/test_dispatch tests/programs/movc_rewrite.asm
+	./tests/test_dispatch tests/programs/movc_rewrite.asm tests/programs/memory_addresses.asm
 	./tests/test_execution tests/programs/movc_rewrite.asm tests/programs/addl_dependency.asm tests/programs/int_dependencies.asm tests/programs/mul_dependencies.asm
 	./tests/test_parser tests/programs/all_opcodes.asm
 

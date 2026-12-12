@@ -98,7 +98,7 @@ cpu_display(const CPU *cpu)
         printf("Committed: CC -> C%d (Z=%d N=%d P=%d)\n", cc.physical,
                !!(flags & FLAG_Z), !!(flags & FLAG_N), !!(flags & FLAG_P));
     }
-    puts("Only Int FU operations, MUL, and HALT are implemented.");
+    printf("LSQ: %d/%d (address generation only)\n", cpu->current.lsq.count, LSQ_SIZE);
 }
 
 void

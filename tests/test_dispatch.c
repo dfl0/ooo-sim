@@ -33,10 +33,58 @@ expect_resource_stall(CPU *cpu, const char *reason)
     assert(cpu->last_events.dispatched_id == 0);
 }
 
+static void
+test_memory_handoff(const char *program)
+{
+    CPU *cpu = cpu_init(program);
+    assert(cpu != NULL);
+    CPUState *state = &cpu->current;
+    for (int cycle = 1; cycle <= 8; ++cycle)
+    {
+        assert(cpu_step(cpu) == 0);
+    }
+    assert(state->fu_lsu.valid && state->fu_lsu.id == 5);
+    assert(!state->lsq.entry[0].addr_valid && state->lsq.entry[0].state == LSQ_WAIT_ADDR);
+    assert(cpu_step(cpu) == 0);
+    const LsqEntry *store = &state->lsq.entry[0];
+    assert(store->addr_valid && store->addr == 0 && store->state == LSQ_READY);
+    assert(store->data.arch == 4 && store->data.phys == state->front_map[4].physical);
+    assert(!state->uprf[store->data.phys].value_valid);
+    assert(state->memory[0] == 0 && !state->rob.entry[store->rob_index].complete);
+
+    const int addresses[] = {12, 20, 16};
+    for (int slot = 1; slot <= 3; ++slot)
+    {
+        assert(cpu_step(cpu) == 0);
+        const LsqEntry *entry = &state->lsq.entry[slot];
+        assert(entry->valid && entry->id == (uint64_t)(slot + 5));
+        assert(entry->addr_valid && entry->addr == addresses[slot - 1]);
+        assert(state->rob.entry[entry->rob_index].lsq_index == slot);
+        assert(entry->is_load == (slot != 2));
+        if (entry->is_load)
+        {
+            int rd = entry->id == 6 ? 5 : 6;
+            assert(entry->dest_phys == state->front_map[rd].physical);
+            assert(!state->uprf[entry->dest_phys].value_valid);
+        }
+        else
+        {
+            assert(entry->dest_phys == NONE && entry->data.phys == store->data.phys);
+        }
+    }
+
+    cpu_reset(cpu);
+    state->fetch_stopped = true;
+    state->dispatch = latch(6, CODE_BASE + 20, cpu->code_memory[5]);
+    state->lsq.count = LSQ_SIZE;
+    expect_resource_stall(cpu, "LSQ full");
+    cpu_stop(cpu);
+}
+
 int
 main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 3);
     CPU *cpu = cpu_init(argv[1]);
     assert(cpu != NULL);
     for (int i = 0; i < UPRF_SIZE; ++i)
@@ -110,8 +158,8 @@ main(int argc, char **argv)
     assert(cpu->current.rs[FU_INT][0].rob_index == ROB_SIZE - 1);
 
     prepare_dispatch(cpu, OPCODE_MOVC);
-    cpu->current.dispatch.instruction.opcode = OPCODE_LOAD;
-    strcpy(cpu->current.dispatch.instruction.opcode_str, "LOAD");
+    cpu->current.dispatch.instruction.opcode = OPCODE_BZ;
+    strcpy(cpu->current.dispatch.instruction.opcode_str, "BZ");
     CPUState before = cpu->current;
     assert(cpu_step(cpu) == -1);
     assert(memcmp(&before, &cpu->current, sizeof(before)) == 0);
@@ -120,5 +168,6 @@ main(int argc, char **argv)
     assert(cpu->current.uprf_free.count == UPRF_SIZE);
     assert(!cpu->current.front_map[1].valid);
     cpu_stop(cpu);
+    test_memory_handoff(argv[2]);
     return 0;
 }

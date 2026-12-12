@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -186,6 +187,32 @@ cpu_execute(CPU *cpu)
 }
 
 static int
+cpu_generate_address(CPU *cpu)
+{
+    const Uop *uop = &cpu->current.fu_lsu;
+    if (!uop->valid)
+    {
+        return 0;
+    }
+    LsqEntry *entry = &cpu->next.lsq.entry[uop->lsq_index];
+    int opcode = uop->instruction.opcode;
+    int base = entry->is_load ? 0 : 1;
+    int offset = (opcode == OPCODE_LDR || opcode == OPCODE_STR)
+               ? uop->src[base + 1].value : uop->instruction.imm;
+    int64_t address = (int64_t)uop->src[base].value + offset;
+    if (address < 0 || address >= 4 * DATA_MEMORY_SIZE || address % 4 != 0)
+    {
+        fprintf(stderr, "%s at PC %d has invalid data address %" PRId64 ".\n",
+                uop->instruction.opcode_str, uop->pc, address);
+        return -1;
+    }
+    entry->addr = (int)address;
+    entry->addr_valid = true;
+    entry->state = LSQ_READY;
+    return 0;
+}
+
+static int
 free_rs_slot(const CPUState *state, FuKind fu)
 {
     for (int i = 0; i < rs_capacity(fu); ++i)
@@ -205,7 +232,8 @@ static const char *const RS_FULL[NUM_FUS] = {
 static bool
 dispatch_supported(int opcode)
 {
-    return isa_fu(opcode) == FU_INT || opcode == OPCODE_MUL || opcode == OPCODE_HALT;
+    int fu = isa_fu(opcode);
+    return fu == FU_INT || fu == FU_MUL || fu == FU_LSU || opcode == OPCODE_HALT;
 }
 
 const char *
@@ -230,6 +258,10 @@ cpu_dispatch_block_reason(const CPU *cpu)
     {
         return RS_FULL[fu];
     }
+    if (fu == FU_LSU && state->lsq.count == LSQ_SIZE)
+    {
+        return "LSQ full";
+    }
     if (isa_has_dest(opcode) && state->uprf_free.count == 0)
     {
         return "no free value register";
@@ -239,6 +271,27 @@ cpu_dispatch_block_reason(const CPU *cpu)
         return "no free CC register";
     }
     return NULL;
+}
+
+static int
+reserve_lsq(Lsq *lsq, Uop *uop)
+{
+    int slot = lsq->tail;
+    bool is_load = uop->dest_phys != NONE;
+    Src data = { .arch = NONE, .phys = NONE };
+    if (!is_load)
+    {
+        data = uop->src[0];
+        uop->src[0] = (Src){ .arch = NONE, .phys = NONE };
+    }
+    lsq->entry[slot] = (LsqEntry){
+        .valid = true, .id = uop->id, .is_load = is_load,
+        .rob_index = uop->rob_index, .data = data,
+        .dest_phys = uop->dest_phys, .state = LSQ_WAIT_ADDR
+    };
+    lsq->tail = (slot + 1) % LSQ_SIZE;
+    lsq->count++;
+    return slot;
 }
 
 static int
@@ -293,6 +346,11 @@ cpu_dispatch(CPU *cpu)
         };
         entry.dest_cc = uop.dest_cc;
     }
+    if (fu == FU_LSU)
+    {
+        uop.lsq_index = reserve_lsq(&next->lsq, &uop);
+        entry.lsq_index = uop.lsq_index;
+    }
     if (fu != FU_NONE)
     {
         // a slot freed by issue this cycle is reusable only next cycle
@@ -310,6 +368,8 @@ value_source_count(int opcode)
 {
     switch (opcode)
     {
+        case OPCODE_STR:
+            return 3;
         case OPCODE_ADD:
         case OPCODE_SUB:
         case OPCODE_MUL:
@@ -317,10 +377,13 @@ value_source_count(int opcode)
         case OPCODE_OR:
         case OPCODE_XOR:
         case OPCODE_CMP:
+        case OPCODE_LDR:
+        case OPCODE_STORE:
             return 2;
         case OPCODE_ADDL:
         case OPCODE_SUBL:
         case OPCODE_CML:
+        case OPCODE_LOAD:
             return 1;
         default:
             return 0;
@@ -335,10 +398,12 @@ cpu_decode(CPU *cpu)
         return 0;
     }
     Uop uop = cpu->current.decode;
+    const Instruction *ins = &uop.instruction;
+    int arch_sources[] = {ins->rs1, ins->rs2, ins->rs3};
     int sources = value_source_count(uop.instruction.opcode);
     for (int i = 0; i < sources; ++i)
     {
-        int arch = i == 0 ? uop.instruction.rs1 : uop.instruction.rs2;
+        int arch = arch_sources[i];
         // an older dispatch can update the front map in this cycle
         RegisterMapping mapping = cpu->next.front_map[arch];
         if (!mapping.valid)
@@ -460,7 +525,7 @@ cpu_step(CPU *cpu)
         cpu_deliver_results(cpu);
         cpu_select_and_issue(cpu);
         cpu_execute(cpu);
-        if (cpu_dispatch(cpu) != 0)
+        if (cpu_generate_address(cpu) != 0 || cpu_dispatch(cpu) != 0)
         {
             cpu->next = cpu->current;
             return -1;
