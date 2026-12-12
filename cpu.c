@@ -1,3 +1,5 @@
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,18 +103,71 @@ cpu_display(const CPU *cpu)
     printf("LSQ: %d/%d (address generation only)\n", cpu->current.lsq.count, LSQ_SIZE);
 }
 
+// returns an error message, or NULL when the whole file is valid
+static const char *
+read_memory_file(FILE *input, int *memory)
+{
+    for (int i = 0; i < DATA_MEMORY_SIZE; ++i)
+    {
+        char token[32], separator;
+        if (fscanf(input, " %31[-+0-9]", token) != 1)
+        {
+            return "expected an integer";
+        }
+        char *end;
+        errno = 0;
+        long value = strtol(token, &end, 10);
+        if (end == token || *end != '\0')
+        {
+            return "expected an integer";
+        }
+        if (errno == ERANGE || value < INT_MIN || value > INT_MAX)
+        {
+            return "integer outside signed 32-bit range";
+        }
+        memory[i] = (int)value;
+        if (fscanf(input, " %c", &separator) != 1)
+        {
+            return NULL;
+        }
+        if (separator != ',')
+        {
+            return "expected a comma between integers";
+        }
+    }
+    return "too many values for data memory";
+}
+
 void
 cpu_set_mem(CPU *cpu, const char *filename)
 {
-    (void)cpu;
-    (void)filename;
-    fprintf(stderr, "Memory loading is not implemented.\n");
+    FILE *input = fopen(filename, "r");
+    if (input == NULL)
+    {
+        fprintf(stderr, "SetMem: cannot open %s.\n", filename);
+        return;
+    }
+    // a bad file leaves memory unchanged
+    int memory[DATA_MEMORY_SIZE] = {0};
+    const char *error = read_memory_file(input, memory);
+    fclose(input);
+    if (error != NULL)
+    {
+        fprintf(stderr, "SetMem: %s: %s.\n", filename, error);
+        return;
+    }
+    memcpy(cpu->current.memory, memory, sizeof(memory));
+    puts("Data memory loaded.");
 }
 
 void
 cpu_show_mem(const CPU *cpu, int address)
 {
-    (void)cpu;
-    (void)address;
-    fprintf(stderr, "Memory display is not implemented.\n");
+    if (address < 0 || address >= 4 * DATA_MEMORY_SIZE || address % 4 != 0)
+    {
+        fprintf(stderr, "Invalid memory address %d: use a multiple of 4 from 0 to %d.\n",
+                address, 4 * (DATA_MEMORY_SIZE - 1));
+        return;
+    }
+    printf("MEM[%d] = %d\n", address, cpu->current.memory[address / 4]);
 }

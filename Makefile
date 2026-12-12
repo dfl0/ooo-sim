@@ -2,7 +2,7 @@ CC = cc
 CFLAGS = -std=c11 -g -Wall -Wextra -Wpedantic
 
 OBJECTS = main.o cpu_driver.o cpu.o cpu_view.o file_parser.o isa.o checkpoint.o
-TESTS = tests/test_dispatch tests/test_execution tests/test_parser tests/test_checkpoint tests/test_branches
+TESTS = tests/test_dispatch tests/test_execution tests/test_parser tests/test_checkpoint tests/test_branches tests/test_memory
 
 .PHONY: all clean test
 all: cpu_sim
@@ -29,6 +29,7 @@ test: $(TESTS)
 	./tests/test_parser tests/programs/all_opcodes.asm
 	./tests/test_checkpoint tests/programs/movc_rewrite.asm
 	./tests/test_branches tests/programs/branches.asm
+	./tests/test_memory tests/programs/movc_rewrite.asm tests/data/values.csv tests/data/bad_values.csv
 
 clean:
 	rm -f $(OBJECTS) cpu_sim $(TESTS)
