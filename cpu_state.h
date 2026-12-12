@@ -115,6 +115,15 @@ typedef struct RegisterMapping
     int physical;
 } RegisterMapping;
 
+typedef enum Exception
+{
+    EXC_NONE,
+    EXC_UNSUPPORTED,
+    EXC_UNMAPPED_SOURCE,
+    EXC_DATA_ADDRESS,
+    EXC_BRANCH_TARGET
+} Exception;
+
 typedef struct ROBEntry
 {
     bool valid;
@@ -127,7 +136,8 @@ typedef struct ROBEntry
     int lsq_index;
     int checkpoint;
     bool complete;
-    int exception;
+    Exception exception; // reported at commit, so wrong-path faults are dropped
+    int64_t exception_value;
 } ROBEntry;
 
 typedef struct Rob
@@ -223,7 +233,7 @@ typedef struct Checkpoint
 typedef struct Redirect
 {
     bool valid;
-    int target_pc;
+    int target_pc; // NONE: bad target, stop fetching
     uint64_t flush_after_id;
     int checkpoint;
     int push_ras;

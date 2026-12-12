@@ -82,3 +82,21 @@ isa_sets_cc(int opcode)
             return false;
     }
 }
+
+bool
+isa_is_cond_branch(int opcode)
+{
+    switch (opcode)
+    {
+        case OPCODE_BZ:
+        case OPCODE_BNZ:
+        case OPCODE_BLE:
+        case OPCODE_BN:
+        case OPCODE_BNN:
+        case OPCODE_BP:
+        case OPCODE_BNP:
+            return true;
+        default:
+            return false;
+    }
+}

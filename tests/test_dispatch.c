@@ -158,8 +158,15 @@ main(int argc, char **argv)
     assert(cpu->current.rs[FU_INT][0].rob_index == ROB_SIZE - 1);
 
     prepare_dispatch(cpu, OPCODE_MOVC);
-    cpu->current.dispatch.instruction.opcode = OPCODE_BZ;
-    strcpy(cpu->current.dispatch.instruction.opcode_str, "BZ");
+    cpu->current.dispatch.instruction.opcode = OPCODE_NOP;
+    assert(cpu_step(cpu) == 0 && cpu->current.rob.entry[0].complete);
+    assert(cpu_step(cpu) == 0 && cpu->current.retired == 1);
+
+    // an unsupported instruction stops the program only when it reaches commit
+    prepare_dispatch(cpu, OPCODE_MOVC);
+    cpu->current.dispatch.instruction.opcode = OPCODE_DIV;
+    strcpy(cpu->current.dispatch.instruction.opcode_str, "DIV");
+    assert(cpu_step(cpu) == 0);
     CPUState before = cpu->current;
     assert(cpu_step(cpu) == -1);
     assert(memcmp(&before, &cpu->current, sizeof(before)) == 0);

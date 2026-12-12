@@ -29,14 +29,48 @@ commit_mapping(CPUState *next, const CPUState *current, int arch, int phys)
 }
 
 static void
+report_exception(const ROBEntry *entry)
+{
+    const char *op = entry->instruction.opcode_str;
+    switch (entry->exception)
+    {
+        case EXC_UNSUPPORTED:
+            fprintf(stderr, "%s at PC %d is not supported.\n", op, entry->pc);
+            break;
+        case EXC_UNMAPPED_SOURCE:
+            if (entry->exception_value == RAT_CC)
+            {
+                fprintf(stderr, "%s at PC %d requires a mapped CC.\n", op, entry->pc);
+                break;
+            }
+            fprintf(stderr, "%s at PC %d requires a mapped source R%" PRId64 ".\n",
+                    op, entry->pc, entry->exception_value);
+            break;
+        case EXC_DATA_ADDRESS:
+            fprintf(stderr, "%s at PC %d has invalid data address %" PRId64 ".\n",
+                    op, entry->pc, entry->exception_value);
+            break;
+        default:
+            fprintf(stderr, "%s at PC %d has invalid target %" PRId64 ".\n",
+                    op, entry->pc, entry->exception_value);
+            break;
+    }
+}
+
+static int
 cpu_commit(CPU *cpu)
 {
     const CPUState *current = &cpu->current;
     CPUState *next = &cpu->next;
     const ROBEntry *entry = &current->rob.entry[current->rob.head];
+    if (current->rob.count && entry->exception != EXC_NONE)
+    {
+        report_exception(entry);
+        return -1;
+    }
     if (!current->rob.count || !entry->complete)
     {
-        return;
+        return 0;
     }
     if (entry->arch_dest != NONE)
     {
@@ -46,11 +80,16 @@ cpu_commit(CPU *cpu)
     {
         commit_mapping(next, current, RAT_CC, entry->dest_cc);
     }
+    if (entry->checkpoint != NONE)
+    {
+        state_checkpoint_release(next, entry->checkpoint);
+    }
     next->halted = entry->instruction.opcode == OPCODE_HALT;
     next->rob.entry[current->rob.head] = (ROBEntry){0};
     next->rob.head = (next->rob.head + 1) % ROB_SIZE;
     next->rob.count--;
     next->retired++;
+    return 0;
 }
 
 static void
@@ -125,6 +164,10 @@ cpu_select_and_issue(CPU *cpu)
                 src->value = cpu->next.uprf[src->phys].value;
             }
         }
+        if (issued->cc_src.phys != NONE)
+        {
+            issued->cc_src.value = cpu->next.ucprf[issued->cc_src.phys].flags;
+        }
         cpu->next.rs[fu][oldest].valid = false;
     }
 }
@@ -186,13 +229,97 @@ cpu_execute(CPU *cpu)
     };
 }
 
-static int
+static bool
+branch_taken(int opcode, int flags)
+{
+    switch (opcode)
+    {
+        case OPCODE_BZ:
+            return flags & FLAG_Z;
+        case OPCODE_BNZ:
+            return !(flags & FLAG_Z);
+        case OPCODE_BLE:
+            return flags & (FLAG_N | FLAG_Z);
+        case OPCODE_BN:
+            return flags & FLAG_N;
+        case OPCODE_BNN:
+            return !(flags & FLAG_N);
+        case OPCODE_BP:
+            return flags & FLAG_P;
+        case OPCODE_BNP:
+            return !(flags & FLAG_P);
+        default:
+            return true;
+    }
+}
+
+static void
+cpu_resolve_branch(CPU *cpu)
+{
+    const Uop *uop = &cpu->current.fu_br;
+    if (!uop->valid)
+    {
+        return;
+    }
+    CPUState *next = &cpu->next;
+    int opcode = uop->instruction.opcode;
+    // only JALR has a destination; its result is the return address
+    next->bus[BUS_BR] = (Bus){
+        .valid = true, .id = uop->id, .rob_index = uop->rob_index,
+        .dest_phys = uop->dest_phys, .dest_cc = uop->dest_cc,
+        .value = uop->pc + 4
+    };
+
+    int64_t target = (int64_t)uop->pc + 4;
+    if (branch_taken(opcode, uop->cc_src.value))
+    {
+        int base = isa_is_cond_branch(opcode) ? uop->pc : uop->src[0].value;
+        target = (int64_t)base + uop->instruction.imm;
+    }
+    // jumps and calls always flush
+    if (target == uop->pred_next_pc && opcode != OPCODE_JUMP && opcode != OPCODE_JALR)
+    {
+        return;
+    }
+    int64_t code_end = CODE_BASE + 4 * (int64_t)cpu->code_memory_size;
+    if (target < CODE_BASE || target > code_end || target % 4 != 0)
+    {
+        next->rob.entry[uop->rob_index].exception = EXC_BRANCH_TARGET;
+        next->rob.entry[uop->rob_index].exception_value = target;
+        target = NONE;
+    }
+    next->redirect = (Redirect){
+        .valid = true, .target_pc = (int)target, .flush_after_id = uop->id,
+        .checkpoint = uop->checkpoint, .push_ras = NONE
+    };
+}
+
+static void
+cpu_recover(CPU *cpu)
+{
+    CPUState *next = &cpu->next;
+    const Redirect *redirect = &next->redirect;
+    if (!redirect->valid)
+    {
+        return;
+    }
+    state_flush_after(next, redirect->flush_after_id);
+    state_checkpoint_restore(next, redirect->checkpoint);
+    // a wrong-path HALT may have stopped fetch
+    next->fetch_stopped = redirect->target_pc == NONE;
+    if (!next->fetch_stopped)
+    {
+        next->pc = redirect->target_pc;
+    }
+}
+
+static void
 cpu_generate_address(CPU *cpu)
 {
     const Uop *uop = &cpu->current.fu_lsu;
     if (!uop->valid)
     {
-        return 0;
+        return;
     }
     LsqEntry *entry = &cpu->next.lsq.entry[uop->lsq_index];
     int opcode = uop->instruction.opcode;
@@ -202,14 +329,13 @@ cpu_generate_address(CPU *cpu)
     int64_t address = (int64_t)uop->src[base].value + offset;
     if (address < 0 || address >= 4 * DATA_MEMORY_SIZE || address % 4 != 0)
     {
-        fprintf(stderr, "%s at PC %d has invalid data address %" PRId64 ".\n",
-                uop->instruction.opcode_str, uop->pc, address);
-        return -1;
+        cpu->next.rob.entry[uop->rob_index].exception = EXC_DATA_ADDRESS;
+        cpu->next.rob.entry[uop->rob_index].exception_value = address;
+        return;
     }
     entry->addr = (int)address;
     entry->addr_valid = true;
     entry->state = LSQ_READY;
-    return 0;
 }
 
 static int
@@ -232,8 +358,7 @@ static const char *const RS_FULL[NUM_FUS] = {
 static bool
 dispatch_supported(int opcode)
 {
-    int fu = isa_fu(opcode);
-    return fu == FU_INT || fu == FU_MUL || fu == FU_LSU || opcode == OPCODE_HALT;
+    return isa_fu(opcode) != FU_NONE || opcode == OPCODE_HALT || opcode == OPCODE_NOP;
 }
 
 const char *
@@ -245,10 +370,6 @@ cpu_dispatch_block_reason(const CPU *cpu)
         return NULL;
     }
     int opcode = state->dispatch.instruction.opcode;
-    if (!dispatch_supported(opcode))
-    {
-        return "unsupported opcode";
-    }
     if (state->rob.count == ROB_SIZE)
     {
         return "ROB full";
@@ -294,25 +415,15 @@ reserve_lsq(Lsq *lsq, Uop *uop)
     return slot;
 }
 
-static int
+static void
 cpu_dispatch(CPU *cpu)
 {
     const Uop *input = &cpu->current.dispatch;
-    if (!input->valid)
+    if (!input->valid || cpu_dispatch_block_reason(cpu) != NULL)
     {
-        return 0;
+        return;
     }
     int opcode = input->instruction.opcode;
-    if (!dispatch_supported(opcode))
-    {
-        fprintf(stderr, "Dispatch is not implemented for %s; state is unchanged.\n",
-                input->instruction.opcode_str);
-        return -1;
-    }
-    if (cpu_dispatch_block_reason(cpu) != NULL)
-    {
-        return 0;
-    }
 
     CPUState *next = &cpu->next;
     int fu = isa_fu(opcode);
@@ -325,8 +436,22 @@ cpu_dispatch(CPU *cpu)
         .instruction = uop.instruction,
         .arch_dest = NONE, .dest_phys = NONE, .dest_cc = NONE,
         .lsq_index = NONE, .checkpoint = NONE,
-        .complete = fu == FU_NONE // HALT needs no FU
+        .complete = fu == FU_NONE // HALT and NOP need no FU
     };
+    if (!dispatch_supported(opcode))
+    {
+        entry.exception = EXC_UNSUPPORTED;
+    }
+    const Src *sources[] = {&uop.src[0], &uop.src[1], &uop.src[2], &uop.cc_src};
+    for (int i = 0; i < 4; ++i)
+    {
+        if (sources[i]->arch != NONE && sources[i]->phys == NONE)
+        {
+            entry.exception = EXC_UNMAPPED_SOURCE;
+            entry.exception_value = sources[i]->arch;
+            break;
+        }
+    }
     if (isa_has_dest(opcode))
     {
         uop.dest_phys = freelist_alloc(&next->uprf_free);
@@ -351,6 +476,12 @@ cpu_dispatch(CPU *cpu)
         uop.lsq_index = reserve_lsq(&next->lsq, &uop);
         entry.lsq_index = uop.lsq_index;
     }
+    if (fu == FU_BR)
+    {
+        // after JALR's own destination is renamed, so a restore keeps it
+        uop.checkpoint = state_checkpoint_save(next, uop.id);
+        entry.checkpoint = uop.checkpoint;
+    }
     if (fu != FU_NONE)
     {
         // a slot freed by issue this cycle is reusable only next cycle
@@ -360,7 +491,6 @@ cpu_dispatch(CPU *cpu)
     next->rob.tail = (next->rob.tail + 1) % ROB_SIZE;
     next->rob.count++;
     next->dispatch.valid = false;
-    return 0;
 }
 
 static int
@@ -384,18 +514,28 @@ value_source_count(int opcode)
         case OPCODE_SUBL:
         case OPCODE_CML:
         case OPCODE_LOAD:
+        case OPCODE_JUMP:
+        case OPCODE_JALR:
+        case OPCODE_RET:
             return 1;
         default:
             return 0;
     }
 }
 
-static int
+static Src
+rename_source(const CPUState *state, int arch)
+{
+    RegisterMapping mapping = state->front_map[arch];
+    return (Src){ .arch = arch, .phys = mapping.valid ? mapping.physical : NONE };
+}
+
+static void
 cpu_decode(CPU *cpu)
 {
     if (!cpu->current.decode.valid || cpu->next.dispatch.valid)
     {
-        return 0;
+        return;
     }
     Uop uop = cpu->current.decode;
     const Instruction *ins = &uop.instruction;
@@ -403,16 +543,12 @@ cpu_decode(CPU *cpu)
     int sources = value_source_count(uop.instruction.opcode);
     for (int i = 0; i < sources; ++i)
     {
-        int arch = arch_sources[i];
         // an older dispatch can update the front map in this cycle
-        RegisterMapping mapping = cpu->next.front_map[arch];
-        if (!mapping.valid)
-        {
-            fprintf(stderr, "%s at PC %d requires a mapped source R%d.\n",
-                    uop.instruction.opcode_str, uop.pc, arch);
-            return -1;
-        }
-        uop.src[i] = (Src){ .arch = arch, .phys = mapping.physical };
+        uop.src[i] = rename_source(&cpu->next, arch_sources[i]);
+    }
+    if (isa_is_cond_branch(uop.instruction.opcode))
+    {
+        uop.cc_src = rename_source(&cpu->next, RAT_CC);
     }
     cpu->next.dispatch = uop;
     cpu->next.decode.valid = false;
@@ -420,7 +556,6 @@ cpu_decode(CPU *cpu)
     {
         cpu->next.fetch_stopped = true;
     }
-    return 0;
 }
 
 static int
@@ -452,6 +587,7 @@ cpu_fetch(CPU *cpu)
     uop.id = cpu->current.next_instruction_id;
     uop.pc = pc;
     uop.instruction = cpu->code_memory[index];
+    uop.pred_next_pc = pc + 4; // always predicts not taken for now
     cpu->next.decode = uop;
     cpu->next.pc = pc + 4;
     cpu->next.next_instruction_id++;
@@ -459,16 +595,17 @@ cpu_fetch(CPU *cpu)
 }
 
 static bool
-value_source_ready(const CPUState *state, int phys)
+source_ready(const CPUState *state, const Src *src)
 {
-    if (state->uprf[phys].value_valid)
+    bool is_cc = src->arch == RAT_CC;
+    if (is_cc ? state->ucprf[src->phys].valid : state->uprf[src->phys].value_valid)
     {
         return true;
     }
     for (int b = 0; b < NUM_BUSES; ++b)
     {
         const Bus *bus = &state->bus[b];
-        if (bus->valid && bus->dest_phys == phys)
+        if (bus->valid && (is_cc ? bus->dest_cc : bus->dest_phys) == src->phys)
         {
             return true;
         }
@@ -495,8 +632,12 @@ cpu_update_operand_readiness(CPU *cpu)
                 Src *src = &uop->src[j];
                 if (src->phys != NONE)
                 {
-                    src->ready = value_source_ready(next, src->phys);
+                    src->ready = source_ready(next, src);
                 }
+            }
+            if (uop->cc_src.phys != NONE)
+            {
+                uop->cc_src.ready = source_ready(next, &uop->cc_src);
             }
         }
     }
@@ -519,18 +660,22 @@ cpu_step(CPU *cpu)
     cpu->next.fu_int = cpu->next.fu_lsu = cpu->next.fu_br = (Uop){0};
     cpu->next.fu_mul[0] = cpu->next.fu_mul[1] = (Uop){0};
     memset(cpu->next.bus, 0, sizeof(cpu->next.bus));
-    cpu_commit(cpu);
+    cpu->next.redirect.valid = false;
+    if (cpu_commit(cpu) != 0)
+    {
+        cpu->next = cpu->current;
+        return -1;
+    }
     if (!cpu->next.halted)
     {
         cpu_deliver_results(cpu);
         cpu_select_and_issue(cpu);
         cpu_execute(cpu);
-        if (cpu_generate_address(cpu) != 0 || cpu_dispatch(cpu) != 0)
-        {
-            cpu->next = cpu->current;
-            return -1;
-        }
-        if (cpu_decode(cpu) != 0 || cpu_fetch(cpu) != 0)
+        cpu_resolve_branch(cpu);
+        cpu_generate_address(cpu);
+        cpu_dispatch(cpu);
+        cpu_decode(cpu);
+        if (cpu_fetch(cpu) != 0)
         {
             cpu->next = cpu->current;
             return -1;
@@ -550,6 +695,7 @@ cpu_step(CPU *cpu)
     {
         events->issued_id[FU_INT] = next->fu_int.valid ? next->fu_int.id : 0;
         events->issued_id[FU_MUL] = next->fu_mul[0].valid ? next->fu_mul[0].id : 0;
+        events->issued_id[FU_BR] = next->fu_br.valid ? next->fu_br.id : 0;
         memcpy(events->writeback, current->bus, sizeof(events->writeback));
     }
     if (next->rob.tail != current->rob.tail)
@@ -574,6 +720,8 @@ cpu_step(CPU *cpu)
         events->fetched_id = next->decode.id;
     }
     events->stopped_fetch = !current->fetch_stopped && next->fetch_stopped;
+    // flush last, so the events still show what the wrong path did this cycle
+    cpu_recover(cpu);
     cpu->next.clock = current->clock + 1;
     cpu->current = cpu->next;
     return cpu->current.halted ? 1 : 0;
