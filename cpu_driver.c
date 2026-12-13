@@ -72,6 +72,12 @@ cpu_commit(CPU *cpu)
     {
         return 0;
     }
+    const LsqEntry *mem = &current->mem_op;
+    if (mem->valid && mem->state == LSQ_DONE && mem->id == entry->id)
+    {
+        next->memory[mem->addr / 4] = mem->data.value;
+        next->mem_op = (LsqEntry){0};
+    }
     if (entry->arch_dest != NONE)
     {
         commit_mapping(next, current, entry->arch_dest, entry->dest_phys);
@@ -358,6 +364,59 @@ cpu_generate_address(CPU *cpu)
     entry->addr = (int)address;
     entry->addr_valid = true;
     entry->state = LSQ_READY;
+}
+
+static void
+cpu_access_memory(CPU *cpu)
+{
+    const CPUState *current = &cpu->current;
+    CPUState *next = &cpu->next;
+    LsqEntry *access = &next->mem_op;
+    if (!current->mem_op.valid)
+    {
+        const LsqEntry *head = &current->lsq.entry[current->lsq.head];
+        if (!current->lsq.count || !current->rob.count
+            || !head->valid || head->state != LSQ_READY || head->rob_index != current->rob.head)
+        {
+            return;
+        }
+        if (!head->is_load
+            && (head->data.phys == NONE || !next->uprf[head->data.phys].value_valid))
+        {
+            return;
+        }
+        *access = *head;
+        if (!access->is_load)
+        {
+            access->data.ready = true;
+            access->data.value = next->uprf[head->data.phys].value;
+        }
+        access->state = LSQ_IN_MEMORY;
+        access->cycles_left = MEM_LATENCY;
+        next->lsq.entry[current->lsq.head] = (LsqEntry){0};
+        next->lsq.head = (current->lsq.head + 1) % LSQ_SIZE;
+        next->lsq.count--;
+        next->rob.entry[head->rob_index].lsq_index = NONE;
+    }
+    if (access->state != LSQ_IN_MEMORY || --access->cycles_left != 0)
+    {
+        return;
+    }
+
+    if (access->is_load)
+    {
+        next->bus[BUS_MEM] = (Bus){
+            .valid = true, .id = access->id, .rob_index = access->rob_index,
+            .dest_phys = access->dest_phys, .dest_cc = NONE,
+            .value = current->memory[access->addr / 4]
+        };
+        *access = (LsqEntry){0};
+    }
+    else
+    {
+        next->rob.entry[access->rob_index].complete = true;
+        access->state = LSQ_DONE;
+    }
 }
 
 static int
@@ -727,6 +786,7 @@ cpu_step(CPU *cpu)
         cpu_execute(cpu);
         cpu_resolve_branch(cpu);
         cpu_generate_address(cpu);
+        cpu_access_memory(cpu);
         cpu_dispatch(cpu);
         cpu_decode(cpu);
         if (cpu_fetch(cpu) != 0)
@@ -749,6 +809,7 @@ cpu_step(CPU *cpu)
     {
         events->issued_id[FU_INT] = next->fu_int.valid ? next->fu_int.id : 0;
         events->issued_id[FU_MUL] = next->fu_mul[0].valid ? next->fu_mul[0].id : 0;
+        events->issued_id[FU_LSU] = next->fu_lsu.valid ? next->fu_lsu.id : 0;
         events->issued_id[FU_BR] = next->fu_br.valid ? next->fu_br.id : 0;
         memcpy(events->writeback, current->bus, sizeof(events->writeback));
     }

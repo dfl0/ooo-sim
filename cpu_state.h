@@ -271,6 +271,7 @@ typedef struct CPUState
     Bus bus[NUM_BUSES];
     Rob rob;
     Lsq lsq;
+    LsqEntry mem_op;
 
     int memory[DATA_MEMORY_SIZE];
 } CPUState;

@@ -100,7 +100,8 @@ cpu_display(const CPU *cpu)
         printf("Committed: CC -> C%d (Z=%d N=%d P=%d)\n", cc.physical,
                !!(flags & FLAG_Z), !!(flags & FLAG_N), !!(flags & FLAG_P));
     }
-    printf("LSQ: %d/%d (address generation only)\n", cpu->current.lsq.count, LSQ_SIZE);
+    printf("LSQ: %d/%d; memory unit: %s\n", cpu->current.lsq.count, LSQ_SIZE,
+           cpu->current.mem_op.valid ? "busy" : "idle");
 }
 
 // returns an error message, or NULL when the whole file is valid

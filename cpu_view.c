@@ -138,6 +138,20 @@ print_execution_path(const CPUState *state, const FrontendEvents *events, FuKind
             latch_label(second, sizeof(second), &state->fu_mul[1]);
             snprintf(stages, sizeof(stages), "M1 [%-5.5s] > M2 [%-5.5s] ", first, second);
             break;
+        case FU_LSU:
+            bus = BUS_MEM;
+            latch_label(first, sizeof(first), &state->fu_lsu);
+            if (state->mem_op.valid)
+            {
+                snprintf(second, sizeof(second), "#%" PRIu64, state->mem_op.id);
+            }
+            else
+            {
+                snprintf(second, sizeof(second), "-");
+            }
+            snprintf(stages, sizeof(stages), "AGU[%-5.5s] > LSQ[%-5d] > MEM[%-5.5s] ",
+                     first, state->lsq.count, second);
+            break;
         case FU_BR:
             bus = BUS_BR;
             latch_label(first, sizeof(first), &state->fu_br);
@@ -234,8 +248,9 @@ cpu_pipeline(const CPU *cpu)
     {
         if (events->issued_id[fu])
         {
+            const char *stage = fu == FU_MUL ? " to M1" : fu == FU_LSU ? " to AGU" : "";
             printf("%s#%" PRIu64 " issues%s", printed ? ", " : "",
-                   events->issued_id[fu], fu == FU_MUL ? " to M1" : "");
+                   events->issued_id[fu], stage);
             printed = 1;
         }
     }
@@ -252,8 +267,9 @@ cpu_pipeline(const CPU *cpu)
             printed = 1;
             continue;
         }
-        printf("%s#%" PRIu64 " %s (tag ", printed ? ", " : "",
-               bus->id, b == BUS_MUL ? "finishes M2" : "executes");
+        const char *action = b == BUS_MUL ? "finishes M2"
+                           : b == BUS_MEM ? "finishes load" : "executes";
+        printf("%s#%" PRIu64 " %s (tag ", printed ? ", " : "", bus->id, action);
         if (bus->dest_phys != NONE)
         {
             printf("P%d", bus->dest_phys);
@@ -336,10 +352,11 @@ cpu_pipeline(const CPU *cpu)
 
     print_execution_path(state, events, FU_INT);
     print_execution_path(state, events, FU_MUL);
-    print_path("MEM", "n/a", "AGU[n/a  ] > LSQ[n/a  ] > MEM[n/a  ] ", "n/a");
+    print_execution_path(state, events, FU_LSU);
     print_execution_path(state, events, FU_BR);
     print_rs_entries(state, FU_INT);
     print_rs_entries(state, FU_MUL);
+    print_rs_entries(state, FU_LSU);
     print_rs_entries(state, FU_BR);
 
     printf("\nROB  %d/%d\n", state->rob.count, ROB_SIZE);
@@ -368,13 +385,18 @@ cpu_pipeline(const CPU *cpu)
         }
         const char *status = entry->complete ? "done" : "waiting";
         if (in_stage(&state->fu_int, entry->id) || in_stage(&state->fu_mul[0], entry->id)
-            || in_stage(&state->fu_br, entry->id))
+            || in_stage(&state->fu_br, entry->id) || in_stage(&state->fu_lsu, entry->id))
         {
             status = "issued";
         }
         if (in_stage(&state->fu_mul[1], entry->id))
         {
             status = "in M2";
+        }
+        if (state->mem_op.valid && state->mem_op.id == entry->id
+            && state->mem_op.state == LSQ_IN_MEMORY)
+        {
+            status = "in memory";
         }
         for (int b = 0; b < NUM_BUSES; ++b)
         {
