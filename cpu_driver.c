@@ -939,7 +939,8 @@ cpu_run(CPU *cpu)
 
     puts("Commands: Initialize, SetMem <file>, ShowMem <address>,");
     puts("Simulate <cycles>, Single_step (or Enter), Display, q/Q");
-    puts("Pipeline, Trace on/off (initially off), Show <btb|ras|bis>");
+    puts("Pipeline, Trace on/off (initially off), Show <name>");
+    puts("Show names: occupancy, free, rat, regs, lsq, btb, ras, bis");
 
     for (;;)
     {

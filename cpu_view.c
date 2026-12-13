@@ -466,10 +466,218 @@ show_bis(const CPUState *state)
     }
 }
 
+static void
+show_free_list(const char *name, char prefix, const FreeList *list)
+{
+    int shown = list->count < 3 ? list->count : 3;
+    printf("%s free: %d/%d  head:", name, list->count, list->size);
+    for (int i = 0; i < shown; ++i)
+    {
+        printf(" %c%d", prefix, list->entries[(list->head + i) % list->size]);
+    }
+    printf("  tail:");
+    for (int i = shown; i > 0; --i)
+    {
+        printf(" %c%d", prefix, list->entries[(list->tail - i + list->size) % list->size]);
+    }
+    printf("\n");
+}
+
+static void
+show_mapping(RegisterMapping mapping, char prefix)
+{
+    if (mapping.valid)
+    {
+        printf("  %c%-6d", prefix, mapping.physical);
+    }
+    else
+    {
+        printf("  %-7s", "-");
+    }
+}
+
+static void
+show_rat(const CPUState *state)
+{
+    puts("Reg    front    back");
+    for (int i = 0; i <= REG_FILE_SIZE; ++i)
+    {
+        if (!state->front_map[i].valid && !state->back_map[i].valid)
+        {
+            continue;
+        }
+        char prefix = i == RAT_CC ? 'C' : 'P';
+        if (i == RAT_CC)
+        {
+            printf("CC   ");
+        }
+        else
+        {
+            printf("R%-4d", i);
+        }
+        show_mapping(state->front_map[i], prefix);
+        show_mapping(state->back_map[i], prefix);
+        printf("\n");
+    }
+}
+
+static bool
+is_free(const FreeList *list, int reg)
+{
+    for (int i = 0; i < list->count; ++i)
+    {
+        if (list->entries[(list->head + i) % list->size] == reg)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+show_regs(const CPUState *state)
+{
+    puts("UPRF (allocated registers, ? = value not ready):");
+    int shown = 0;
+    for (int i = 0; i < UPRF_SIZE; ++i)
+    {
+        if (is_free(&state->uprf_free, i))
+        {
+            continue;
+        }
+        const PhysicalRegister *reg = &state->uprf[i];
+        if (reg->value_valid)
+        {
+            printf("  P%-3d = %-8d", i, reg->value);
+        }
+        else
+        {
+            printf("  P%-3d = %-8s", i, "?");
+        }
+        if (++shown % 6 == 0)
+        {
+            printf("\n");
+        }
+    }
+    if (shown % 6 != 0)
+    {
+        printf("\n");
+    }
+    puts("UCPRF (allocated registers):");
+    for (int i = 0; i < UCPRF_SIZE; ++i)
+    {
+        if (is_free(&state->ucprf_free, i))
+        {
+            continue;
+        }
+        const CCRegister *reg = &state->ucprf[i];
+        if (reg->valid)
+        {
+            printf("  C%d: Z=%d N=%d P=%d\n", i, !!(reg->flags & FLAG_Z),
+                   !!(reg->flags & FLAG_N), !!(reg->flags & FLAG_P));
+        }
+        else
+        {
+            printf("  C%d: not ready\n", i);
+        }
+    }
+}
+
+static const char *
+lsq_state_name(LsqState state)
+{
+    switch (state)
+    {
+        case LSQ_WAIT_ADDR: return "waiting for address";
+        case LSQ_READY:     return "address ready";
+        case LSQ_IN_MEMORY: return "in memory";
+        case LSQ_DONE:      return "done";
+    }
+    return "?";
+}
+
+static void
+show_lsq_entry(const LsqEntry *entry)
+{
+    printf("  #%-4" PRIu64 " %-5s ROB=%-3d", entry->id,
+           entry->is_load ? "LOAD" : "STORE", entry->rob_index);
+    if (entry->addr_valid)
+    {
+        printf(" address=%-5d", entry->addr);
+    }
+    else
+    {
+        printf(" address=%-5s", "?");
+    }
+    printf(" %s\n", lsq_state_name(entry->state));
+}
+
+static void
+show_lsq(const CPUState *state)
+{
+    printf("LSQ: %d/%d, oldest first\n", state->lsq.count, LSQ_SIZE);
+    for (int i = 0; i < state->lsq.count; ++i)
+    {
+        show_lsq_entry(&state->lsq.entry[(state->lsq.head + i) % LSQ_SIZE]);
+    }
+    printf("Memory unit:");
+    if (state->mem_op.valid)
+    {
+        printf("\n");
+        show_lsq_entry(&state->mem_op);
+    }
+    else
+    {
+        printf(" idle\n");
+    }
+}
+
+static void
+show_occupancy(const CPUState *state)
+{
+    int checkpoints = 0;
+    for (int i = 0; i < CHECKPOINT_SIZE; ++i)
+    {
+        checkpoints += state->checkpoint[i].valid;
+    }
+    printf("ROB          %3d/%d\n", state->rob.count, ROB_SIZE);
+    printf("Int RS       %3d/%d\n", rs_count(state, FU_INT), rs_capacity(FU_INT));
+    printf("MUL RS       %3d/%d\n", rs_count(state, FU_MUL), rs_capacity(FU_MUL));
+    printf("LD/ST RS     %3d/%d\n", rs_count(state, FU_LSU), rs_capacity(FU_LSU));
+    printf("Branch RS    %3d/%d\n", rs_count(state, FU_BR), rs_capacity(FU_BR));
+    printf("LSQ          %3d/%d\n", state->lsq.count, LSQ_SIZE);
+    printf("BIS          %3d/%d\n", state->bis.count, BIS_SIZE);
+    printf("Return stack %3d/%d\n", state->ras.count, RAS_SIZE);
+    printf("Checkpoints  %3d/%d\n", checkpoints, CHECKPOINT_SIZE);
+    printf("UPRF in use  %3d/%d\n", UPRF_SIZE - state->uprf_free.count, UPRF_SIZE);
+    printf("UCPRF in use %3d/%d\n", UCPRF_SIZE - state->ucprf_free.count, UCPRF_SIZE);
+}
+
 void
 cpu_show(const CPU *cpu, const char *name)
 {
-    if (strcmp(name, "btb") == 0)
+    if (strcmp(name, "free") == 0)
+    {
+        show_free_list("UPRF", 'P', &cpu->current.uprf_free);
+        show_free_list("UCPRF", 'C', &cpu->current.ucprf_free);
+    }
+    else if (strcmp(name, "rat") == 0)
+    {
+        show_rat(&cpu->current);
+    }
+    else if (strcmp(name, "regs") == 0)
+    {
+        show_regs(&cpu->current);
+    }
+    else if (strcmp(name, "lsq") == 0)
+    {
+        show_lsq(&cpu->current);
+    }
+    else if (strcmp(name, "occupancy") == 0)
+    {
+        show_occupancy(&cpu->current);
+    }
+    else if (strcmp(name, "btb") == 0)
     {
         show_btb(&cpu->current);
     }
@@ -483,6 +691,6 @@ cpu_show(const CPU *cpu, const char *name)
     }
     else
     {
-        puts("Use Show btb, Show ras or Show bis.");
+        puts("Use Show occupancy, free, rat, regs, lsq, btb, ras or bis.");
     }
 }
