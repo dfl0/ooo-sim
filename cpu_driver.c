@@ -140,6 +140,45 @@ fu_input(CPUState *state, FuKind fu)
     }
 }
 
+static int
+operand_value(const CPUState *state, const Src *src)
+{
+    bool is_cc = src->arch == RAT_CC;
+    if (is_cc ? state->ucprf[src->phys].valid : state->uprf[src->phys].value_valid)
+    {
+        return is_cc ? state->ucprf[src->phys].flags : state->uprf[src->phys].value;
+    }
+    for (int b = 0; b < NUM_BUSES; ++b)
+    {
+        const Bus *bus = &state->bus[b];
+        if (bus->valid && (is_cc ? bus->dest_cc : bus->dest_phys) == src->phys)
+        {
+            return is_cc ? bus->flags : bus->value;
+        }
+    }
+    return src->value;
+}
+
+// an instruction woken by an early tag issues before its operand exists and
+// takes it from the forwarding bus as it starts executing
+static Uop
+with_operands(const CPUState *state, const Uop *uop)
+{
+    Uop result = *uop;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (result.src[i].phys != NONE)
+        {
+            result.src[i].value = operand_value(state, &result.src[i]);
+        }
+    }
+    if (result.cc_src.phys != NONE)
+    {
+        result.cc_src.value = operand_value(state, &result.cc_src);
+    }
+    return result;
+}
+
 static void
 cpu_select_and_issue(CPU *cpu)
 {
@@ -187,7 +226,7 @@ result_flags(int value)
 static void
 cpu_execute(CPU *cpu)
 {
-    cpu->next.fu_mul[1] = cpu->current.fu_mul[0];
+    cpu->next.fu_mul[1] = with_operands(&cpu->current, &cpu->current.fu_mul[0]);
     const Uop *mul = &cpu->current.fu_mul[1];
     if (mul->valid)
     {
@@ -199,7 +238,8 @@ cpu_execute(CPU *cpu)
         };
     }
 
-    const Uop *uop = &cpu->current.fu_int;
+    Uop int_uop = with_operands(&cpu->current, &cpu->current.fu_int);
+    const Uop *uop = &int_uop;
     if (!uop->valid)
     {
         return;
@@ -269,7 +309,8 @@ valid_target(const CPU *cpu, int64_t target)
 static void
 cpu_resolve_branch(CPU *cpu)
 {
-    const Uop *uop = &cpu->current.fu_br;
+    Uop br_uop = with_operands(&cpu->current, &cpu->current.fu_br);
+    const Uop *uop = &br_uop;
     if (!uop->valid)
     {
         return;
@@ -344,7 +385,8 @@ cpu_recover(CPU *cpu)
 static void
 cpu_generate_address(CPU *cpu)
 {
-    const Uop *uop = &cpu->current.fu_lsu;
+    Uop lsu_uop = with_operands(&cpu->current, &cpu->current.fu_lsu);
+    const Uop *uop = &lsu_uop;
     if (!uop->valid)
     {
         return;
@@ -708,10 +750,23 @@ cpu_fetch(CPU *cpu)
 }
 
 static bool
+announces(const Uop *uop, const Src *src)
+{
+    int dest = src->arch == RAT_CC ? uop->dest_cc : uop->dest_phys;
+    return uop->valid && dest == src->phys;
+}
+
+static bool
 source_ready(const CPUState *state, const Src *src)
 {
     bool is_cc = src->arch == RAT_CC;
     if (is_cc ? state->ucprf[src->phys].valid : state->uprf[src->phys].value_valid)
+    {
+        return true;
+    }
+    // early tags: these finish next cycle, so a consumer can issue now
+    if (announces(&state->fu_int, src) || announces(&state->fu_mul[1], src)
+        || announces(&state->fu_br, src))
     {
         return true;
     }

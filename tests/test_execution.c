@@ -44,16 +44,17 @@ test_addl_dependency(const char *program, bool stall_dispatch)
     RegisterMapping cc = cpu->current.front_map[RAT_CC];
     assert(cc.valid && !cpu->current.ucprf[cc.physical].valid);
     assert(!cpu->current.back_map[RAT_CC].valid);
+    assert(cpu_step(cpu) == 0);
+    assert(cpu->current.clock == (stall_dispatch ? 7 : 5));
+    assert(cpu->last_events.issued_id[FU_INT] == 2);
     if (!stall_dispatch)
     {
-        assert(cpu_step(cpu) == 0);
-        assert(cpu->current.bus[BUS_INT].id == 1 && cpu->last_events.issued_id[FU_INT] == 0);
+        // the early tag lets ADDL issue while MOVC executes
+        assert(cpu->current.bus[BUS_INT].id == 1);
         assert(!cpu->current.uprf[cpu->current.front_map[1].physical].value_valid);
     }
-    assert(cpu_step(cpu) == 0);
-    assert(cpu->current.clock == (stall_dispatch ? 7 : 6));
-    assert(cpu->last_events.issued_id[FU_INT] == 2 && cpu->current.fu_int.src[0].value == 3);
     assert(cpu_step(cpu) == 0 && cpu->current.bus[BUS_INT].id == 2);
+    assert(cpu->current.bus[BUS_INT].value == 7);
     assert(!cpu->current.ucprf[cc.physical].valid);
     assert(cpu_step(cpu) == 0 && cpu->last_events.writeback[BUS_INT].id == 2);
     assert(cpu->current.ucprf[cc.physical].valid);
@@ -64,7 +65,7 @@ test_addl_dependency(const char *program, bool stall_dispatch)
     RegisterMapping result = cpu->current.back_map[2];
     assert(result.valid && cpu->current.uprf[result.physical].value == 7);
     assert(cpu_step(cpu) == 1 && cpu->last_events.committed_id == 3);
-    assert(cpu->current.clock == (stall_dispatch ? 11 : 10));
+    assert(cpu->current.clock == (stall_dispatch ? 11 : 9));
     cpu_stop(cpu);
 }
 
@@ -104,7 +105,7 @@ test_mul_dependencies(const char *program)
     CPU *cpu = cpu_init(program);
     assert(cpu != NULL);
     const CPUState *state = &cpu->current;
-    for (int cycle = 1; cycle <= 8; ++cycle)
+    for (int cycle = 1; cycle <= 7; ++cycle)
     {
         assert(cpu_step(cpu) == 0);
     }
@@ -120,14 +121,14 @@ test_mul_dependencies(const char *program)
     assert(cpu_step(cpu) == 0);
     assert(state->uprf[product].value_valid && state->uprf[product].value == -12);
     assert(bus->valid && bus->id == 4 && bus->value == 16);
-    assert(!state->fu_int.valid);
-    assert(cpu_step(cpu) == 0);
+    // the early tag from M1 lets the ADD issue while the MUL is in M2
     assert(state->fu_int.valid && state->fu_int.id == 5);
-    assert(state->fu_int.src[0].value == -12 && state->fu_int.src[1].value == 16);
+    assert(cpu_step(cpu) == 0);
+    assert(state->bus[BUS_INT].id == 5 && state->bus[BUS_INT].value == 4);
 
-    for (int cycle = 12; cycle <= 15; ++cycle)
+    for (int cycle = 11; cycle <= 13; ++cycle)
     {
-        assert(cpu_step(cpu) == (cycle == 15 ? 1 : 0));
+        assert(cpu_step(cpu) == (cycle == 13 ? 1 : 0));
     }
     assert(state->halted && state->retired == 6);
     RegisterMapping sum = state->back_map[5];
