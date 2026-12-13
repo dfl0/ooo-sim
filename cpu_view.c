@@ -402,3 +402,65 @@ cpu_pipeline(const CPU *cpu)
     puts("\nBoxes: next-cycle occupants; events/BUS: traffic during the completed cycle.");
     puts("BUS T=tag, D=data; RS R=ready, W=waiting; -=empty; n/a=unimplemented.");
 }
+
+static void
+show_btb(const CPUState *state)
+{
+    puts("BTB:");
+    for (int i = 0; i < BTB_SIZE; ++i)
+    {
+        const BtbEntry *entry = &state->btb[i];
+        if (!entry->valid)
+        {
+            printf("  [%d] empty\n", i);
+            continue;
+        }
+        printf("  [%d] PC=%d target=%d counter=%d%d (%s)\n", i, entry->pc, entry->target,
+               entry->counter >> 1, entry->counter & 1,
+               entry->counter >= 2 ? "taken" : "not taken");
+    }
+}
+
+static void
+show_ras(const Ras *ras)
+{
+    printf("Return stack: %d/%d, top first\n", ras->count, RAS_SIZE);
+    for (int i = 1; i <= ras->count; ++i)
+    {
+        printf("  %d\n", ras->addr[(ras->tos + RAS_SIZE - i) % RAS_SIZE]);
+    }
+}
+
+static void
+show_bis(const CPUState *state)
+{
+    const Bis *bis = &state->bis;
+    printf("BIS: %d/%d, oldest first\n", bis->count, BIS_SIZE);
+    for (int i = 0; i < bis->count; ++i)
+    {
+        const BisEntry *entry = &bis->entry[(bis->head + i) % BIS_SIZE];
+        printf("  #%" PRIu64 " ROB=%d checkpoint=%d %s\n", entry->id, entry->rob_index,
+               entry->checkpoint, entry->valid ? "unresolved" : "resolved");
+    }
+}
+
+void
+cpu_show(const CPU *cpu, const char *name)
+{
+    if (strcmp(name, "btb") == 0)
+    {
+        show_btb(&cpu->current);
+    }
+    else if (strcmp(name, "ras") == 0)
+    {
+        show_ras(&cpu->current.ras);
+    }
+    else if (strcmp(name, "bis") == 0)
+    {
+        show_bis(&cpu->current);
+    }
+    else
+    {
+        puts("Use Show btb, Show ras or Show bis.");
+    }
+}

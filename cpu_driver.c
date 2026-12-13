@@ -817,7 +817,7 @@ cpu_run(CPU *cpu)
 
     puts("Commands: Initialize, SetMem <file>, ShowMem <address>,");
     puts("Simulate <cycles>, Single_step (or Enter), Display, q/Q");
-    puts("Pipeline, Trace on/off (initially off)");
+    puts("Pipeline, Trace on/off (initially off), Show <btb|ras|bis>");
 
     for (;;)
     {
@@ -859,6 +859,10 @@ cpu_run(CPU *cpu)
         else if (count == 1 && strcmp(command, "Pipeline") == 0)
         {
             cpu_pipeline(cpu);
+        }
+        else if (count == 2 && strcmp(command, "Show") == 0)
+        {
+            cpu_show(cpu, argument);
         }
         else if (count == 2 && strcmp(command, "Trace") == 0)
         {
