@@ -770,6 +770,12 @@ source_ready(const CPUState *state, const Src *src)
     {
         return true;
     }
+    const LsqEntry *load = &state->mem_op;
+    if (!is_cc && load->valid && load->is_load && load->state == LSQ_IN_MEMORY
+        && load->cycles_left == 1 && load->dest_phys == src->phys)
+    {
+        return true;
+    }
     for (int b = 0; b < NUM_BUSES; ++b)
     {
         const Bus *bus = &state->bus[b];

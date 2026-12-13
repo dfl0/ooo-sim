@@ -34,10 +34,12 @@ main(int argc, char **argv)
     assert(cpu_step(cpu) == 0);
     const Bus *bus = &state->bus[BUS_MEM];
     assert(bus->valid && bus->id == 4 && bus->value == 9);
-    assert(!state->uprf[bus->dest_phys].value_valid && !state->fu_int.valid);
+    // the early tag lets the ADD issue while the load finishes
+    assert(!state->uprf[bus->dest_phys].value_valid);
+    assert(state->fu_int.valid && state->fu_int.id == 5);
     assert(cpu_step(cpu) == 0);
     assert(cpu->last_events.writeback[BUS_MEM].id == 4);
-    assert(state->fu_int.id == 5 && state->fu_int.src[0].value == 9);
+    assert(state->bus[BUS_INT].id == 5 && state->bus[BUS_INT].value == 18);
     assert(!state->back_map[3].valid);
     assert(cpu_step(cpu) == 0 && cpu->last_events.committed_id == 4);
 
