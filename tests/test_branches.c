@@ -89,11 +89,12 @@ main(int argc, char **argv)
         assert(!state->checkpoint[i].valid);
     }
 
-    // on the right path the same faults stop the program at commit
+    // a register that was never written reads 0: R6 = 0 + 6, so BLE falls
+    // through and the load from address 7 stops the program at commit
     Instruction add = cpu->code_memory[7];
     cpu->code_memory[7].rs1 = 20;
     cpu_reset(cpu);
-    assert(run(cpu) == -1 && state->retired == 15);
+    assert(run(cpu) == -1 && state->uprf[state->back_map[6].physical].value == 6);
     cpu->code_memory[7] = add;
 
     cpu->code_memory[6].imm = 2;

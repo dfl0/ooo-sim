@@ -125,7 +125,6 @@ typedef enum Exception
 {
     EXC_NONE,
     EXC_UNSUPPORTED,
-    EXC_UNMAPPED_SOURCE,
     EXC_DATA_ADDRESS,
     EXC_BRANCH_TARGET
 } Exception;

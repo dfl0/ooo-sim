@@ -37,15 +37,6 @@ report_exception(const ROBEntry *entry)
         case EXC_UNSUPPORTED:
             fprintf(stderr, "%s at PC %d is not supported.\n", op, entry->pc);
             break;
-        case EXC_UNMAPPED_SOURCE:
-            if (entry->exception_value == RAT_CC)
-            {
-                fprintf(stderr, "%s at PC %d requires a mapped CC.\n", op, entry->pc);
-                break;
-            }
-            fprintf(stderr, "%s at PC %d requires a mapped source R%" PRId64 ".\n",
-                    op, entry->pc, entry->exception_value);
-            break;
         case EXC_DATA_ADDRESS:
             fprintf(stderr, "%s at PC %d has invalid data address %" PRId64 ".\n",
                     op, entry->pc, entry->exception_value);
@@ -422,13 +413,13 @@ cpu_access_memory(CPU *cpu)
         {
             return;
         }
-        if (!head->is_load
-            && (head->data.phys == NONE || !next->uprf[head->data.phys].value_valid))
+        if (!head->is_load && head->data.phys != NONE
+            && !next->uprf[head->data.phys].value_valid)
         {
             return;
         }
         *access = *head;
-        if (!access->is_load)
+        if (!access->is_load && head->data.phys != NONE)
         {
             access->data.ready = true;
             access->data.value = next->uprf[head->data.phys].value;
@@ -569,16 +560,6 @@ cpu_dispatch(CPU *cpu)
     {
         entry.exception = EXC_UNSUPPORTED;
     }
-    const Src *sources[] = {&uop.src[0], &uop.src[1], &uop.src[2], &uop.cc_src};
-    for (int i = 0; i < 4; ++i)
-    {
-        if (sources[i]->arch != NONE && sources[i]->phys == NONE)
-        {
-            entry.exception = EXC_UNMAPPED_SOURCE;
-            entry.exception_value = sources[i]->arch;
-            break;
-        }
-    }
     if (isa_has_dest(opcode))
     {
         uop.dest_phys = freelist_alloc(&next->uprf_free);
@@ -659,7 +640,12 @@ static Src
 rename_source(const CPUState *state, int arch)
 {
     RegisterMapping mapping = state->front_map[arch];
-    return (Src){ .arch = arch, .phys = mapping.valid ? mapping.physical : NONE };
+    if (!mapping.valid)
+    {
+        // never written: reads 0, and the flags read clear, as in Project 1
+        return (Src){ .arch = arch, .phys = NONE, .ready = true, .value = 0 };
+    }
+    return (Src){ .arch = arch, .phys = mapping.physical };
 }
 
 static void
