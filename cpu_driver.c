@@ -132,7 +132,8 @@ fu_input(CPUState *state, FuKind fu)
 }
 
 static int
-operand_value(const CPUState *state, const Src *src)
+operand_value(const CPUState *state, const Src *src, uint64_t consumer_id, int operand,
+              FrontendEvents *events)
 {
     bool is_cc = src->arch == RAT_CC;
     if (is_cc ? state->ucprf[src->phys].valid : state->uprf[src->phys].value_valid)
@@ -144,6 +145,9 @@ operand_value(const CPUState *state, const Src *src)
         const Bus *bus = &state->bus[b];
         if (bus->valid && (is_cc ? bus->dest_cc : bus->dest_phys) == src->phys)
         {
+            events->forwarded[events->forwarded_count++] = (ForwardedOperand){
+                .consumer_id = consumer_id, .bus = b, .operand = operand
+            };
             return is_cc ? bus->flags : bus->value;
         }
     }
@@ -153,19 +157,23 @@ operand_value(const CPUState *state, const Src *src)
 // an instruction woken by an early tag issues before its operand exists and
 // takes it from the forwarding bus as it starts executing
 static Uop
-with_operands(const CPUState *state, const Uop *uop)
+with_operands(const CPUState *state, const Uop *uop, FrontendEvents *events)
 {
     Uop result = *uop;
+    if (!uop->valid)
+    {
+        return result;
+    }
     for (int i = 0; i < 3; ++i)
     {
         if (result.src[i].phys != NONE)
         {
-            result.src[i].value = operand_value(state, &result.src[i]);
+            result.src[i].value = operand_value(state, &result.src[i], uop->id, i + 1, events);
         }
     }
     if (result.cc_src.phys != NONE)
     {
-        result.cc_src.value = operand_value(state, &result.cc_src);
+        result.cc_src.value = operand_value(state, &result.cc_src, uop->id, NONE, events);
     }
     return result;
 }
@@ -215,9 +223,9 @@ result_flags(int value)
 }
 
 static void
-cpu_execute(CPU *cpu)
+cpu_execute(CPU *cpu, FrontendEvents *events)
 {
-    cpu->next.fu_mul[1] = with_operands(&cpu->current, &cpu->current.fu_mul[0]);
+    cpu->next.fu_mul[1] = with_operands(&cpu->current, &cpu->current.fu_mul[0], events);
     const Uop *mul = &cpu->current.fu_mul[1];
     if (mul->valid)
     {
@@ -229,7 +237,7 @@ cpu_execute(CPU *cpu)
         };
     }
 
-    Uop int_uop = with_operands(&cpu->current, &cpu->current.fu_int);
+    Uop int_uop = with_operands(&cpu->current, &cpu->current.fu_int, events);
     const Uop *uop = &int_uop;
     if (!uop->valid)
     {
@@ -298,9 +306,9 @@ valid_target(const CPU *cpu, int64_t target)
 }
 
 static bool
-cpu_resolve_branch(CPU *cpu)
+cpu_resolve_branch(CPU *cpu, FrontendEvents *events)
 {
-    Uop br_uop = with_operands(&cpu->current, &cpu->current.fu_br);
+    Uop br_uop = with_operands(&cpu->current, &cpu->current.fu_br, events);
     const Uop *uop = &br_uop;
     if (!uop->valid)
     {
@@ -375,9 +383,9 @@ cpu_recover(CPU *cpu)
 }
 
 static void
-cpu_generate_address(CPU *cpu)
+cpu_generate_address(CPU *cpu, FrontendEvents *events)
 {
-    Uop lsu_uop = with_operands(&cpu->current, &cpu->current.fu_lsu);
+    Uop lsu_uop = with_operands(&cpu->current, &cpu->current.fu_lsu, events);
     const Uop *uop = &lsu_uop;
     if (!uop->valid)
     {
@@ -827,14 +835,16 @@ cpu_step(CPU *cpu)
         cpu->next = cpu->current;
         return -1;
     }
+    FrontendEvents cycle_events = {0};
+    FrontendEvents *events = &cycle_events;
     bool branch_was_taken = false;
     if (!cpu->next.halted)
     {
         cpu_deliver_results(cpu);
         cpu_select_and_issue(cpu);
-        cpu_execute(cpu);
-        branch_was_taken = cpu_resolve_branch(cpu);
-        cpu_generate_address(cpu);
+        cpu_execute(cpu, events);
+        branch_was_taken = cpu_resolve_branch(cpu, events);
+        cpu_generate_address(cpu, events);
         cpu_access_memory(cpu);
         cpu_dispatch(cpu);
         cpu_decode(cpu);
@@ -848,8 +858,6 @@ cpu_step(CPU *cpu)
     // record completed transitions only; failed steps retain the last cycle's events
     const CPUState *current = &cpu->current;
     const CPUState *next = &cpu->next;
-    FrontendEvents *events = &cpu->last_events;
-    *events = (FrontendEvents){0};
     if (next->retired != current->retired)
     {
         events->committed_id = current->rob.entry[current->rob.head].id;
@@ -899,6 +907,7 @@ cpu_step(CPU *cpu)
     }
     events->stopped_fetch = events->decoded_id
                             && current->decode.instruction.opcode == OPCODE_HALT;
+    cpu->last_events = cycle_events;
     // flush last, so the events still show what the wrong path did this cycle
     cpu_record_timeline(cpu);
     cpu_recover(cpu);
@@ -951,7 +960,7 @@ cpu_run(CPU *cpu)
 
     puts("Commands: Initialize, SetMem <file>, ShowMem <address>,");
     puts("Simulate <cycles>, Single_step (or Enter), Display, q/Q");
-    puts("Pipeline [detail], Trace on/detailed/off (initially off), Show <name>");
+    puts("Pipeline [detail], Trace on/detail/off (initially off), Show <name>");
     printf("Timeline (last %d cycles)\n", TIMELINE_CYCLES);
     puts("Show names: occupancy, free, rat, regs, lsq, btb, ras, bis");
 
@@ -1022,7 +1031,7 @@ cpu_run(CPU *cpu)
             }
             else
             {
-                puts("Use Trace on, Trace detailed, or Trace off.");
+                puts("Use Trace on, Trace detail, or Trace off.");
             }
         }
         else if (count == 1 && strcmp(command, "Single_step") == 0)

@@ -275,6 +275,13 @@ typedef struct CPUState
     int memory[DATA_MEMORY_SIZE];
 } CPUState;
 
+typedef struct ForwardedOperand
+{
+    uint64_t consumer_id;
+    BusKind bus;
+    int operand;
+} ForwardedOperand;
+
 // display history, not scheduling or forwarding state
 typedef struct FrontendEvents
 {
@@ -283,6 +290,8 @@ typedef struct FrontendEvents
     bool branch_taken;
     uint64_t issued_id[NUM_FUS];
     Bus writeback[NUM_BUSES];
+    ForwardedOperand forwarded[NUM_FUS * 4];
+    int forwarded_count;
     Uop fetched;
     int fetched_btb_slot;
     BtbEntry fetched_btb;

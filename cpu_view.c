@@ -609,30 +609,58 @@ cpu_pipeline(const CPU *cpu)
 }
 
 static void
-show_btb(const CPUState *state)
+show_btb(const CPUState *state, bool detail)
 {
-    puts("BTB:");
+    if (detail)
+    {
+        int used = 0;
+        for (int i = 0; i < BTB_SIZE; ++i)
+        {
+            used += state->btb[i].valid;
+        }
+        printf("    BTB: %d/%d%s\n", used, BTB_SIZE, used ? "" : " (empty)");
+    }
+    else
+    {
+        puts("BTB:");
+    }
     for (int i = 0; i < BTB_SIZE; ++i)
     {
         const BtbEntry *entry = &state->btb[i];
         if (!entry->valid)
         {
-            printf("  [%d] empty\n", i);
+            if (!detail)
+            {
+                printf("  [%d] empty\n", i);
+            }
             continue;
         }
-        printf("  [%d] PC=%d target=%d counter=%d%d (%s)\n", i, entry->pc, entry->target,
+        printf("%s  [%d] PC=%d target=%d counter=%d%d (%s)\n",
+               detail ? "    " : "", i, entry->pc, entry->target,
                entry->counter >> 1, entry->counter & 1,
                entry->counter >= 2 ? "taken" : "not taken");
     }
 }
 
 static void
-show_ras(const Ras *ras)
+show_ras(const Ras *ras, bool detail)
 {
-    printf("Return stack: %d/%d, top first\n", ras->count, RAS_SIZE);
+    if (detail)
+    {
+        printf("    RAS: %d/%d%s", ras->count, RAS_SIZE, ras->count ? ", top first:" : " (empty)");
+    }
+    else
+    {
+        printf("Return stack: %d/%d, top first\n", ras->count, RAS_SIZE);
+    }
     for (int i = 1; i <= ras->count; ++i)
     {
-        printf("  %d\n", ras->addr[(ras->tos + RAS_SIZE - i) % RAS_SIZE]);
+        int addr = ras->addr[(ras->tos + RAS_SIZE - i) % RAS_SIZE];
+        printf(detail ? " %d" : "  %d\n", addr);
+    }
+    if (detail)
+    {
+        putchar('\n');
     }
 }
 
@@ -680,9 +708,9 @@ show_mapping(RegisterMapping mapping, char prefix)
 }
 
 static void
-show_rat(const CPUState *state)
+show_rat(const CPUState *state, const char *indent)
 {
-    puts("Reg    front    back");
+    printf("%sReg    front    back\n", indent);
     for (int i = 0; i <= REG_FILE_SIZE; ++i)
     {
         if (!state->front_map[i].valid && !state->back_map[i].valid)
@@ -690,6 +718,7 @@ show_rat(const CPUState *state)
             continue;
         }
         char prefix = i == RAT_CC ? 'C' : 'P';
+        printf("%s", indent);
         if (i == RAT_CC)
         {
             printf("CC   ");
@@ -718,9 +747,13 @@ is_free(const FreeList *list, int reg)
 }
 
 static void
-show_regs(const CPUState *state)
+show_regs(const CPUState *state, bool detail)
 {
-    puts("UPRF (allocated registers, ? = value not ready):");
+    const char *indent = detail ? "    " : "";
+    int columns = detail ? 3 : 6;
+    int value_width = detail ? 11 : 8;
+    printf("%sUPRF (allocated registers, ? = value not ready):%s\n",
+           indent, detail && state->uprf_free.count == UPRF_SIZE ? " -" : "");
     int shown = 0;
     for (int i = 0; i < UPRF_SIZE; ++i)
     {
@@ -729,24 +762,29 @@ show_regs(const CPUState *state)
             continue;
         }
         const PhysicalRegister *reg = &state->uprf[i];
+        if (shown % columns == 0)
+        {
+            printf("%s", indent);
+        }
         if (reg->value_valid)
         {
-            printf("  P%-3d = %-8d", i, reg->value);
+            printf("  P%-3d = %-*d", i, value_width, reg->value);
         }
         else
         {
-            printf("  P%-3d = %-8s", i, "?");
+            printf("  P%-3d = %-*s", i, value_width, "?");
         }
-        if (++shown % 6 == 0)
+        if (++shown % columns == 0)
         {
             printf("\n");
         }
     }
-    if (shown % 6 != 0)
+    if (shown % columns != 0)
     {
         printf("\n");
     }
-    puts("UCPRF (allocated registers):");
+    printf("%sUCPRF (allocated registers):%s\n", indent,
+           detail && state->ucprf_free.count == UCPRF_SIZE ? " -" : "");
     for (int i = 0; i < UCPRF_SIZE; ++i)
     {
         if (is_free(&state->ucprf_free, i))
@@ -756,12 +794,12 @@ show_regs(const CPUState *state)
         const CCRegister *reg = &state->ucprf[i];
         if (reg->valid)
         {
-            printf("  C%d: Z=%d N=%d P=%d\n", i, !!(reg->flags & FLAG_Z),
+            printf("%s  C%d: Z=%d N=%d P=%d\n", indent, i, !!(reg->flags & FLAG_Z),
                    !!(reg->flags & FLAG_N), !!(reg->flags & FLAG_P));
         }
         else
         {
-            printf("  C%d: not ready\n", i);
+            printf("%s  C%d: not ready\n", indent, i);
         }
     }
 }
@@ -780,9 +818,9 @@ lsq_state_name(LsqState state)
 }
 
 static void
-show_lsq_entry(const LsqEntry *entry)
+show_lsq_entry(const LsqEntry *entry, const char *indent)
 {
-    printf("  #%-4" PRIu64 " %-5s ROB=%-3d", entry->id,
+    printf("%s  #%-4" PRIu64 " %-5s ROB=%-3d", indent, entry->id,
            entry->is_load ? "LOAD" : "STORE", entry->rob_index);
     if (entry->addr_valid)
     {
@@ -796,18 +834,18 @@ show_lsq_entry(const LsqEntry *entry)
 }
 
 static void
-show_lsq(const CPUState *state)
+show_lsq(const CPUState *state, const char *indent)
 {
-    printf("LSQ: %d/%d, oldest first\n", state->lsq.count, LSQ_SIZE);
+    printf("%sLSQ: %d/%d, oldest first\n", indent, state->lsq.count, LSQ_SIZE);
     for (int i = 0; i < state->lsq.count; ++i)
     {
-        show_lsq_entry(&state->lsq.entry[(state->lsq.head + i) % LSQ_SIZE]);
+        show_lsq_entry(&state->lsq.entry[(state->lsq.head + i) % LSQ_SIZE], indent);
     }
-    printf("Memory unit:");
+    printf("%sMemory unit:", indent);
     if (state->mem_op.valid)
     {
         printf("\n");
-        show_lsq_entry(&state->mem_op);
+        show_lsq_entry(&state->mem_op, indent);
     }
     else
     {
@@ -816,9 +854,9 @@ show_lsq(const CPUState *state)
 }
 
 static void
-show_stage(const char *stage, uint64_t id, int pc, const Instruction *ins)
+show_stage(const char *indent, const char *stage, uint64_t id, int pc, const Instruction *ins)
 {
-    printf("  %-20s ", stage);
+    printf("%s%-20s ", indent, stage);
     if (ins == NULL)
     {
         puts("-");
@@ -841,7 +879,7 @@ show_fetch_prediction(const FrontendEvents *events)
     if (isa_is_cond_branch(opcode))
     {
         const BtbEntry *entry = &events->fetched_btb;
-        printf("Fetch prediction #%" PRIu64 ": BTB ", fetched->id);
+        printf("  %-20s #%" PRIu64 "  BTB ", "Prediction", fetched->id);
         if (entry->valid)
         {
             printf("hit [%d], target=%d, counter=%d%d; ",
@@ -856,7 +894,7 @@ show_fetch_prediction(const FrontendEvents *events)
     }
     else if (opcode == OPCODE_RET)
     {
-        printf("Fetch prediction #%" PRIu64 ": RAS ", fetched->id);
+        printf("  %-20s #%" PRIu64 "  RAS ", "Prediction", fetched->id);
         if (fetched->pred_next_pc == NONE)
         {
             puts("empty; fetch waits for the return target");
@@ -869,8 +907,64 @@ show_fetch_prediction(const FrontendEvents *events)
     }
     else if (opcode == OPCODE_JUMP || opcode == OPCODE_JALR)
     {
-        printf("Fetch prediction #%" PRIu64 ": no target prediction; fall through -> PC=%d\n",
-               fetched->id, fetched->pred_next_pc);
+        printf("  %-20s #%" PRIu64 "  fall through -> PC=%d (no target prediction)\n",
+               "Prediction", fetched->id, fetched->pred_next_pc);
+    }
+}
+
+static void
+show_data_movement(const CPUState *state, const FrontendEvents *events)
+{
+    static const char *const names[NUM_BUSES] = {
+        [BUS_INT] = "INT", [BUS_MUL] = "MUL", [BUS_BR] = "BR", [BUS_MEM] = "MEM"
+    };
+    bool shown = false;
+    for (BusKind b = BUS_INT; b < NUM_BUSES; ++b)
+    {
+        const Bus *bus = &events->writeback[b];
+        if (!bus->valid || (bus->dest_phys == NONE && bus->dest_cc == NONE))
+        {
+            continue;
+        }
+        if (!shown)
+        {
+            puts("  Bus deliveries:");
+            shown = true;
+        }
+        printf("    %s #%" PRIu64 " ->", names[b], bus->id);
+        if (bus->dest_phys != NONE)
+        {
+            printf(" P%d=%d", bus->dest_phys, bus->value);
+        }
+        if (bus->dest_cc != NONE)
+        {
+            printf(" C%d (Z=%d N=%d P=%d)", bus->dest_cc,
+                   !!(bus->flags & FLAG_Z), !!(bus->flags & FLAG_N), !!(bus->flags & FLAG_P));
+        }
+        putchar('\n');
+        for (int i = 0; i < events->forwarded_count; ++i)
+        {
+            const ForwardedOperand *read = &events->forwarded[i];
+            if (read->bus != b)
+            {
+                continue;
+            }
+            printf("      forwarded to #%" PRIu64 " ", read->consumer_id);
+            if (read->operand == NONE)
+            {
+                printf("CC (C%d)", bus->dest_cc);
+            }
+            else
+            {
+                printf("src%d (P%d)", read->operand, bus->dest_phys);
+            }
+            puts(state->redirect.valid && read->consumer_id > state->redirect.flush_after_id
+                 ? " (squashed)" : "");
+        }
+    }
+    if (!shown)
+    {
+        printf("  %-20s -\n", "Bus deliveries");
     }
 }
 
@@ -882,10 +976,19 @@ cpu_pipeline_detail(const CPU *cpu)
     const FrontendEvents *events = &cpu->last_events;
     const Uop *fetched = &events->fetched;
     bool squashed = fetched->valid && !in_stage(&state->decode, fetched->id);
-    puts("\nDetailed trace:");
-    show_stage(squashed ? "Fetch (squashed)" : "Fetch this cycle",
+    puts("\n-- Detailed trace --");
+    printf("\nDuring cycle %d\n", state->clock);
+    show_stage("  ", squashed ? "Fetch (squashed)" : "Fetched",
                fetched->id, fetched->pc, fetched->valid ? &fetched->instruction : NULL);
-    puts("Stage occupants at end of cycle:");
+    show_fetch_prediction(events);
+    show_data_movement(state, events);
+    if (state->redirect.valid && state->redirect.push_ras != NONE)
+    {
+        printf("  %-20s %d\n", "RAS push", state->redirect.push_ras);
+    }
+
+    printf("\nEnd of cycle %d\n", state->clock);
+    puts("  Stage occupants:");
     const struct { const char *name; const Uop *uop; } stages[] = {
         {"Decode / Rename 1", &state->decode},
         {"Rename 2 / Dispatch", &state->dispatch},
@@ -898,26 +1001,25 @@ cpu_pipeline_detail(const CPU *cpu)
     for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i)
     {
         const Uop *uop = stages[i].uop;
-        show_stage(stages[i].name, uop->id, uop->pc, uop->valid ? &uop->instruction : NULL);
+        show_stage("    ", stages[i].name, uop->id, uop->pc,
+                   uop->valid ? &uop->instruction : NULL);
     }
     const LsqEntry *mem = &state->mem_op;
     const ROBEntry *entry = mem->valid ? &state->rob.entry[mem->rob_index] : NULL;
-    show_stage("Memory access", mem->id, entry ? entry->pc : 0,
+    show_stage("    ", "Memory access", mem->id, entry ? entry->pc : 0,
                entry ? &entry->instruction : NULL);
 
-    show_fetch_prediction(events);
-    if (state->redirect.valid && state->redirect.push_ras != NONE)
-    {
-        printf("RAS push: %d\n", state->redirect.push_ras);
-    }
-    show_btb(state);
-    show_ras(&state->ras);
+    puts("  Predictor state:");
+    show_btb(state, true);
+    show_ras(&state->ras, true);
     if (state->lsq.count || mem->valid)
     {
-        show_lsq(state);
+        puts("  Memory:");
+        show_lsq(state, "    ");
     }
-    show_rat(state);
-    show_regs(state);
+    puts("  Registers:");
+    show_rat(state, "    ");
+    show_regs(state, true);
 }
 
 static void
@@ -951,15 +1053,15 @@ cpu_show(const CPU *cpu, const char *name)
     }
     else if (strcmp(name, "rat") == 0)
     {
-        show_rat(&cpu->current);
+        show_rat(&cpu->current, "");
     }
     else if (strcmp(name, "regs") == 0)
     {
-        show_regs(&cpu->current);
+        show_regs(&cpu->current, false);
     }
     else if (strcmp(name, "lsq") == 0)
     {
-        show_lsq(&cpu->current);
+        show_lsq(&cpu->current, "");
     }
     else if (strcmp(name, "occupancy") == 0)
     {
@@ -967,11 +1069,11 @@ cpu_show(const CPU *cpu, const char *name)
     }
     else if (strcmp(name, "btb") == 0)
     {
-        show_btb(&cpu->current);
+        show_btb(&cpu->current, false);
     }
     else if (strcmp(name, "ras") == 0)
     {
-        show_ras(&cpu->current.ras);
+        show_ras(&cpu->current.ras, false);
     }
     else if (strcmp(name, "bis") == 0)
     {
