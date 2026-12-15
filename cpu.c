@@ -40,6 +40,7 @@ cpu_reset(CPU *cpu)
     state->redirect.push_ras = NONE;
     cpu->next = cpu->current;
     cpu->last_events = (FrontendEvents){0};
+    memset(cpu->timeline, 0, sizeof(cpu->timeline));
 }
 
 void

@@ -900,6 +900,7 @@ cpu_step(CPU *cpu)
     events->stopped_fetch = events->decoded_id
                             && current->decode.instruction.opcode == OPCODE_HALT;
     // flush last, so the events still show what the wrong path did this cycle
+    cpu_record_timeline(cpu);
     cpu_recover(cpu);
     cpu->next.clock = current->clock + 1;
     cpu->current = cpu->next;
@@ -951,6 +952,7 @@ cpu_run(CPU *cpu)
     puts("Commands: Initialize, SetMem <file>, ShowMem <address>,");
     puts("Simulate <cycles>, Single_step (or Enter), Display, q/Q");
     puts("Pipeline [detail], Trace on/detailed/off (initially off), Show <name>");
+    printf("Timeline (last %d cycles)\n", TIMELINE_CYCLES);
     puts("Show names: occupancy, free, rat, regs, lsq, btb, ras, bis");
 
     for (;;)
@@ -997,6 +999,10 @@ cpu_run(CPU *cpu)
         else if (count == 2 && strcmp(command, "Pipeline") == 0 && strcmp(argument, "detail") == 0)
         {
             cpu_pipeline_detail(cpu);
+        }
+        else if (count == 1 && strcmp(command, "Timeline") == 0)
+        {
+            cpu_timeline(cpu);
         }
         else if (count == 2 && strcmp(command, "Show") == 0)
         {

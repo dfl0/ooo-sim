@@ -197,6 +197,187 @@ in_stage(const Uop *uop, uint64_t id)
     return uop->valid && uop->id == id;
 }
 
+static void
+timeline_add(TimelineCycle *cycle, const Redirect *redirect, uint64_t id, int pc,
+             const char *stage)
+{
+    if (redirect->valid && id > redirect->flush_after_id)
+    {
+        stage = "X";
+    }
+    cycle->cells[cycle->count++] = (TimelineCell){ .id = id, .pc = pc, .stage = stage };
+}
+
+static const char *
+timeline_rob_stage(const CPU *cpu, const ROBEntry *entry)
+{
+    const CPUState *current = &cpu->current;
+    const CPUState *next = &cpu->next;
+    const FrontendEvents *events = &cpu->last_events;
+    uint64_t id = entry->id;
+    if (events->dispatched_id == id)
+    {
+        return "Q";
+    }
+    for (int fu = 0; fu < NUM_FUS; ++fu)
+    {
+        if (events->issued_id[fu] == id)
+        {
+            return "I";
+        }
+    }
+    const struct { const Uop *uop; const char *stage; } units[] = {
+        {&current->fu_int, "EX"},
+        {&current->fu_mul[0], "M1"},
+        {&current->fu_mul[1], "M2"},
+        {&current->fu_lsu, "AG"},
+        {&current->fu_br, "BR"}
+    };
+    for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); ++i)
+    {
+        if (in_stage(units[i].uop, id))
+        {
+            return units[i].stage;
+        }
+    }
+    for (int b = 0; b < NUM_BUSES; ++b)
+    {
+        const Bus *bus = &events->writeback[b];
+        if (bus->valid && bus->id == id)
+        {
+            return "WB";
+        }
+    }
+    if ((current->mem_op.valid && current->mem_op.id == id
+         && current->mem_op.state == LSQ_IN_MEMORY)
+        || (next->mem_op.valid && next->mem_op.id == id
+            && next->mem_op.state == LSQ_IN_MEMORY))
+    {
+        return "MEM";
+    }
+    if (entry->complete || entry->exception != EXC_NONE)
+    {
+        return "ROB";
+    }
+    if (entry->lsq_index != NONE && next->lsq.entry[entry->lsq_index].addr_valid)
+    {
+        return "LSQ";
+    }
+    return "RS";
+}
+
+void
+cpu_record_timeline(CPU *cpu)
+{
+    const CPUState *next = &cpu->next;
+    const FrontendEvents *events = &cpu->last_events;
+    int clock = cpu->current.clock + 1;
+    TimelineCycle *cycle = &cpu->timeline[clock % TIMELINE_CYCLES];
+    cycle->count = 0;
+
+    if (events->committed_id)
+    {
+        const Rob *rob = &cpu->current.rob;
+        const ROBEntry *entry = &rob->entry[rob->head];
+        timeline_add(cycle, &next->redirect, entry->id, entry->pc, "C");
+    }
+    for (int i = 0; i < next->rob.count; ++i)
+    {
+        const ROBEntry *entry = &next->rob.entry[(next->rob.head + i) % ROB_SIZE];
+        timeline_add(cycle, &next->redirect, entry->id, entry->pc, timeline_rob_stage(cpu, entry));
+    }
+    if (next->dispatch.valid)
+    {
+        const Uop *uop = &next->dispatch;
+        timeline_add(cycle, &next->redirect, uop->id, uop->pc,
+                     events->decoded_id == uop->id ? "D" : "FE");
+    }
+    if (next->decode.valid)
+    {
+        const Uop *uop = &next->decode;
+        timeline_add(cycle, &next->redirect, uop->id, uop->pc,
+                     in_stage(&events->fetched, uop->id) ? "F" : "FE");
+    }
+}
+
+void
+cpu_timeline(const CPU *cpu)
+{
+    const int last = cpu->current.clock;
+    if (last == 0)
+    {
+        puts("No completed cycles yet.");
+        return;
+    }
+    const int count = last < TIMELINE_CYCLES ? last : TIMELINE_CYCLES;
+    const int first = last - count + 1;
+    int id_width = snprintf(NULL, 0, "#%" PRIu64, cpu->current.next_instruction_id);
+    int cell_width = snprintf(NULL, 0, "%d", last);
+    if (id_width < 3)
+    {
+        id_width = 3;
+    }
+    if (cell_width < 3)
+    {
+        cell_width = 3;
+    }
+    printf("Timeline: cycles %d-%d (activity during each cycle)\n", first, last);
+    printf("%-*s %-25s |", id_width, "ID", "Instruction");
+    const TimelineCycle *cycles[TIMELINE_CYCLES];
+    int cursor[TIMELINE_CYCLES] = {0};
+    for (int col = 0; col < count; ++col)
+    {
+        cycles[col] = &cpu->timeline[(first + col) % TIMELINE_CYCLES];
+        printf(" %*d", cell_width, first + col);
+    }
+    putchar('\n');
+    for (;;)
+    {
+        const TimelineCell *row = NULL;
+        for (int col = 0; col < count; ++col)
+        {
+            if (cursor[col] < cycles[col]->count)
+            {
+                const TimelineCell *cell = &cycles[col]->cells[cursor[col]];
+                if (row == NULL || cell->id < row->id)
+                {
+                    row = cell;
+                }
+            }
+        }
+        if (row == NULL)
+        {
+            break;
+        }
+        char instruction[160] = "?", label[32];
+        if (row->pc >= CODE_BASE && (row->pc - CODE_BASE) % 4 == 0)
+        {
+            int index = (row->pc - CODE_BASE) / 4;
+            if (index < cpu->code_memory_size)
+            {
+                format_instruction(instruction, sizeof(instruction), &cpu->code_memory[index]);
+            }
+        }
+        snprintf(label, sizeof(label), "#%" PRIu64, row->id);
+        printf("%-*s %-25.25s |", id_width, label, instruction);
+        for (int col = 0; col < count; ++col)
+        {
+            const char *stage = ".";
+            if (cursor[col] < cycles[col]->count
+                && cycles[col]->cells[cursor[col]].id == row->id)
+            {
+                stage = cycles[col]->cells[cursor[col]++].stage;
+            }
+            printf(" %*s", cell_width, stage);
+        }
+        putchar('\n');
+    }
+    puts("F fetch, D decode, Q dispatch, I issue, WB writeback, C commit");
+    puts("EX integer, M1/M2 multiply, AG address, MEM access, BR branch");
+    puts("FE front-end hold, RS waits to issue, LSQ waits for access, ROB waits to retire");
+    puts("X squashed, . not present");
+}
+
 void
 cpu_pipeline(const CPU *cpu)
 {

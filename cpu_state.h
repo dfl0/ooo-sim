@@ -295,6 +295,21 @@ typedef struct FrontendEvents
     bool stopped_fetch;
 } FrontendEvents;
 
+enum { TIMELINE_CYCLES = 12, TIMELINE_CELLS = ROB_SIZE + 3 };
+
+typedef struct TimelineCell
+{
+    uint64_t id;
+    int pc;
+    const char *stage;
+} TimelineCell;
+
+typedef struct TimelineCycle
+{
+    int count;
+    TimelineCell cells[TIMELINE_CELLS];
+} TimelineCycle;
+
 struct CPU
 {
     // loaded once and not copied with the per-cycle state
@@ -303,7 +318,10 @@ struct CPU
     CPUState current;
     CPUState next;
     FrontendEvents last_events;
+    TimelineCycle timeline[TIMELINE_CYCLES];
 };
+
+void cpu_record_timeline(CPU *cpu);
 
 static inline void
 freelist_init(FreeList *list, int size)
