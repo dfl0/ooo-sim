@@ -925,6 +925,7 @@ step_with_trace(CPU *cpu, TraceMode trace)
     int result = cpu_step(cpu);
     if (cpu->current.clock != previous_clock)
     {
+        cpu_chart_record(cpu);
         if (trace == TRACE_DETAIL)
         {
             cpu_pipeline_detail(cpu);
@@ -962,6 +963,7 @@ cpu_run(CPU *cpu)
     puts("Simulate <cycles>, Single_step (or Enter), Display, q/Q");
     puts("Pipeline [detail], Trace on/detail/off (initially off), Show <name>");
     printf("Timeline (last %d cycles)\n", TIMELINE_CYCLES);
+    puts("Export [name]: write the run so far as a pipeline trace, name.kanata (default trace.kanata)");
     puts("Show names: occupancy, free, rat, regs, lsq, btb, ras, bis");
 
     for (;;)
@@ -996,6 +998,7 @@ cpu_run(CPU *cpu)
         else if (count == 1 && strcmp(command, "Initialize") == 0)
         {
             cpu_reset(cpu);
+            cpu_chart_reset();
         }
         else if (count == 1 && strcmp(command, "Display") == 0)
         {
@@ -1012,6 +1015,41 @@ cpu_run(CPU *cpu)
         else if (count == 1 && strcmp(command, "Timeline") == 0)
         {
             cpu_timeline(cpu);
+        }
+        else if ((count == 1 || count == 2) && strcmp(command, "Export") == 0)
+        {
+            // no name means trace.kanata, and a name without an extension gets .kanata
+            char path[160];
+            if (count == 1)
+            {
+                strcpy(path, "trace.kanata");
+            }
+            else
+            {
+                const char *base = strrchr(argument, '/');
+                base = base ? base + 1 : argument;
+                if (strchr(base, '.') == NULL)
+                {
+                    snprintf(path, sizeof(path), "%s.kanata", argument);
+                }
+                else
+                {
+                    snprintf(path, sizeof(path), "%s", argument);
+                }
+            }
+
+            if (cpu->current.clock == 0)
+            {
+                puts("Nothing has run yet.");
+            }
+            else if (cpu_kanata(cpu, path))
+            {
+                printf("Wrote %s.\n", path);
+            }
+            else
+            {
+                printf("Cannot write %s.\n", path);
+            }
         }
         else if (count == 2 && strcmp(command, "Show") == 0)
         {

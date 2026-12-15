@@ -1084,3 +1084,402 @@ cpu_show(const CPU *cpu, const char *name)
         puts("Use Show occupancy, free, rat, regs, lsq, btb, ras or bis.");
     }
 }
+
+// pipeline history: what each instruction did in each cycle, for Export
+enum { CHART_CYCLES = 4096, CHART_CELLS = 24, CHART_IDS = 4096 };
+
+typedef struct ChartCell
+{
+    uint64_t id;
+    char stage;
+} ChartCell;
+
+typedef struct ChartRow
+{
+    uint64_t id;
+    int pc;
+    Instruction instruction;
+    char note[24];
+    // the in-flight producers it was still waiting on when it dispatched
+    uint64_t waits_on[4];
+    int waits;
+} ChartRow;
+
+static ChartCell chart_cells[CHART_CYCLES][CHART_CELLS];
+static int chart_count[CHART_CYCLES];
+static ChartRow chart_rows[CHART_IDS];
+static uint64_t chart_agu_id;
+static uint64_t chart_br_id;
+static uint64_t chart_flushed_after;
+
+void
+cpu_chart_reset(void)
+{
+    memset(chart_count, 0, sizeof(chart_count));
+    memset(chart_rows, 0, sizeof(chart_rows));
+    chart_agu_id = 0;
+    chart_br_id = 0;
+    chart_flushed_after = 0;
+}
+
+// a later stage in the same cycle wins, so each cell shows one letter
+static int
+stage_rank(char stage)
+{
+    switch (stage)
+    {
+        case 'F': return 1;
+        case 'D': return 2;
+        case 'R': return 3;
+        case 'I': return 4;
+        case 'A': return 5;
+        case 'E': return 6;
+        case 'M': return 6;
+        case 'W': return 7;
+        case 'C': return 8;
+        default:  return 9; // x: flushed
+    }
+}
+
+static void
+chart_mark(int cycle, uint64_t id, char stage)
+{
+    if (!id)
+    {
+        return;
+    }
+    ChartCell *cells = chart_cells[cycle % CHART_CYCLES];
+    int *count = &chart_count[cycle % CHART_CYCLES];
+    for (int i = 0; i < *count; ++i)
+    {
+        if (cells[i].id == id)
+        {
+            if (stage_rank(stage) > stage_rank(cells[i].stage))
+            {
+                cells[i].stage = stage;
+            }
+            return;
+        }
+    }
+    if (*count < CHART_CELLS)
+    {
+        cells[(*count)++] = (ChartCell){ .id = id, .stage = stage };
+    }
+}
+
+static char
+chart_stage(int cycle, uint64_t id)
+{
+    const ChartCell *cells = chart_cells[cycle % CHART_CYCLES];
+    for (int i = 0; i < chart_count[cycle % CHART_CYCLES]; ++i)
+    {
+        if (cells[i].id == id)
+        {
+            return cells[i].stage;
+        }
+    }
+    return 0;
+}
+
+// the ROB entry that will write this tag
+static uint64_t
+chart_producer(const CPUState *state, int phys, bool cc)
+{
+    for (int i = 0; i < ROB_SIZE; ++i)
+    {
+        const ROBEntry *entry = &state->rob.entry[i];
+        if (entry->valid && (cc ? entry->dest_cc : entry->dest_phys) == phys)
+        {
+            return entry->id;
+        }
+    }
+    return 0;
+}
+
+static void
+chart_wait_on(const CPUState *state, ChartRow *row, const Src *src, bool cc)
+{
+    // still on its way: the value is not in the register file yet
+    if (src->arch == NONE || src->phys == NONE
+        || (cc ? state->ucprf[src->phys].valid : state->uprf[src->phys].value_valid))
+    {
+        return;
+    }
+    uint64_t producer = chart_producer(state, src->phys, cc);
+    for (int w = 0; w < row->waits; ++w)
+    {
+        if (row->waits_on[w] == producer)
+        {
+            return;
+        }
+    }
+    if (producer && row->waits < 4)
+    {
+        row->waits_on[row->waits++] = producer;
+    }
+}
+
+static void
+chart_waits(const CPUState *state, uint64_t id)
+{
+    ChartRow *row = &chart_rows[id % CHART_IDS];
+    row->waits = 0;
+    for (int fu = 0; fu < NUM_FUS; ++fu)
+    {
+        for (int i = 0; i < RS_MAX_SIZE; ++i)
+        {
+            const Uop *uop = &state->rs[fu][i];
+            if (uop->valid && uop->id == id)
+            {
+                for (int s = 0; s < 3; ++s)
+                {
+                    chart_wait_on(state, row, &uop->src[s], false);
+                }
+                chart_wait_on(state, row, &uop->cc_src, true);
+            }
+        }
+    }
+    // store data waits in the LSQ
+    for (int i = 0; i < LSQ_SIZE; ++i)
+    {
+        const LsqEntry *entry = &state->lsq.entry[i];
+        if (entry->valid && entry->id == id && !entry->is_load)
+        {
+            chart_wait_on(state, row, &entry->data, false);
+        }
+    }
+}
+
+// called after every cycle with the state that cycle produced
+void
+cpu_chart_record(const CPU *cpu)
+{
+    const CPUState *state = &cpu->current;
+    const FrontendEvents *events = &cpu->last_events;
+    int cycle = state->clock;
+    chart_count[cycle % CHART_CYCLES] = 0;
+
+    if (events->fetched.valid)
+    {
+        const Uop *fetched = &events->fetched;
+        ChartRow *row = &chart_rows[fetched->id % CHART_IDS];
+        *row = (ChartRow){ .id = fetched->id, .pc = fetched->pc,
+                           .instruction = fetched->instruction };
+        chart_mark(cycle, fetched->id, 'F');
+    }
+    chart_mark(cycle, events->decoded_id, 'D');
+    chart_mark(cycle, events->dispatched_id, 'R');
+    if (events->dispatched_id)
+    {
+        chart_waits(state, events->dispatched_id);
+    }
+    for (int fu = 0; fu < NUM_FUS; ++fu)
+    {
+        chart_mark(cycle, events->issued_id[fu], 'I');
+    }
+    chart_mark(cycle, chart_agu_id, 'A');
+    chart_agu_id = state->fu_lsu.valid ? state->fu_lsu.id : 0;
+    if (state->fu_mul[1].valid)
+    {
+        chart_mark(cycle, state->fu_mul[1].id, 'E');
+    }
+    for (int b = 0; b < NUM_BUSES; ++b)
+    {
+        if (state->bus[b].valid)
+        {
+            chart_mark(cycle, state->bus[b].id, b == BUS_MEM ? 'M' : 'E');
+        }
+        if (events->writeback[b].valid)
+        {
+            chart_mark(cycle, events->writeback[b].id, 'W');
+        }
+    }
+    if (state->mem_op.valid && state->mem_op.state == LSQ_IN_MEMORY)
+    {
+        chart_mark(cycle, state->mem_op.id, 'M');
+    }
+    chart_mark(cycle, events->committed_id, 'C');
+
+    // a flush leaves its redirect in the state until the next cycle starts
+    const Redirect *redirect = &state->redirect;
+    // what entered the branch unit last cycle resolved this cycle
+    uint64_t resolved_id = redirect->valid ? redirect->flush_after_id : chart_br_id;
+    chart_br_id = state->fu_br.valid ? state->fu_br.id : 0;
+    if (resolved_id)
+    {
+        ChartRow *row = &chart_rows[resolved_id % CHART_IDS];
+        int opcode = row->instruction.opcode;
+        if (!redirect->valid)
+        {
+            snprintf(row->note, sizeof(row->note), "guessed right");
+        }
+        else if (isa_is_cond_branch(opcode) || opcode == OPCODE_RET)
+        {
+            snprintf(row->note, sizeof(row->note), "MISPREDICT, flush");
+        }
+        else
+        {
+            snprintf(row->note, sizeof(row->note), "always flushes");
+        }
+    }
+    if (redirect->valid)
+    {
+        // everything younger that was fetched is gone
+        for (uint64_t id = redirect->flush_after_id + 1; id < state->next_instruction_id; ++id)
+        {
+            if (id > chart_flushed_after)
+            {
+                chart_mark(cycle, id, 'x');
+                snprintf(chart_rows[id % CHART_IDS].note, sizeof(chart_rows[0].note), "wrong path");
+            }
+        }
+        chart_flushed_after = state->next_instruction_id - 1;
+    }
+}
+
+// Kanata log (Konata's format): one line per stage change, tab separated
+static const char *
+kanata_stage(char stage)
+{
+    switch (stage)
+    {
+        case 'A': return "XA"; // X marks the stages Konata draws wakeup arrows between
+        case 'E': return "X";
+        case 'M': return "XM";
+        default:  return NULL;
+    }
+}
+
+static const char *
+kanata_wait(char last)
+{
+    switch (last)
+    {
+        case 'R': return "rs";
+        case 'A': return "lsq";
+        case 'F':
+        case 'D': return "stall";
+        default:  return "rob";
+    }
+}
+
+int
+cpu_kanata(const CPU *cpu, const char *path)
+{
+    int last = cpu->current.clock;
+    int first = last - CHART_CYCLES + 1 < 1 ? 1 : last - CHART_CYCLES + 1;
+    FILE *out = fopen(path, "w");
+    if (!out)
+    {
+        return 0;
+    }
+    static uint64_t file_id[CHART_IDS];
+    static char current[CHART_IDS]; // last stage letter, 0: not started or finished
+    static bool waiting[CHART_IDS];
+    memset(file_id, 0, sizeof(file_id));
+    memset(current, 0, sizeof(current));
+    memset(waiting, 0, sizeof(waiting));
+    uint64_t next_file_id = 1, low = 0, high = 0, retired = 0, retire_now = 0;
+
+    fprintf(out, "Kanata\t0004\nC=\t%d\n", first);
+    for (int c = first; c <= last; ++c)
+    {
+        if (c > first)
+        {
+            fprintf(out, "C\t1\n");
+        }
+        if (retire_now)
+        {
+            fprintf(out, "R\t%" PRIu64 "\t%" PRIu64 "\t0\n", file_id[retire_now % CHART_IDS] - 1, retired++);
+            current[retire_now % CHART_IDS] = 0;
+            retire_now = 0;
+        }
+        // ids only grow, so new instructions show up in order
+        uint64_t lo = UINT64_MAX, hi = 0;
+        for (int i = 0; i < chart_count[c % CHART_CYCLES]; ++i)
+        {
+            uint64_t id = chart_cells[c % CHART_CYCLES][i].id;
+            lo = id < lo ? id : lo;
+            hi = id > hi ? id : hi;
+        }
+        if (!low && hi)
+        {
+            low = lo;
+        }
+        high = hi > high ? hi : high;
+        for (uint64_t id = low; id && id <= high; ++id)
+        {
+            int k = id % CHART_IDS;
+            char stage = chart_stage(c, id);
+            if (stage && !file_id[k])
+            {
+                const ChartRow *row = &chart_rows[k];
+                char text[160];
+                format_instruction(text, sizeof(text), &row->instruction);
+                file_id[k] = next_file_id++;
+                fprintf(out, "I\t%" PRIu64 "\t%" PRIu64 "\t0\n", file_id[k] - 1, id);
+                fprintf(out, "L\t%" PRIu64 "\t0\t#%" PRIu64 " %d: %s\n", file_id[k] - 1, id,
+                        row->pc, row->id == id ? text : "?");
+            }
+            if (!file_id[k] || (!current[k] && !stage))
+            {
+                continue;
+            }
+            uint64_t fid = file_id[k] - 1;
+            if (stage == 'x')
+            {
+                if (chart_rows[k].id == id && chart_rows[k].note[0])
+                {
+                    fprintf(out, "L\t%" PRIu64 "\t1\t%s\n", fid, chart_rows[k].note);
+                }
+                fprintf(out, "R\t%" PRIu64 "\t0\t1\n", fid);
+                current[k] = 0;
+                file_id[k] = UINT64_MAX; // done, never reopen
+                continue;
+            }
+            if (!stage)
+            {
+                if (!waiting[k])
+                {
+                    fprintf(out, "S\t%" PRIu64 "\t0\t%s\n", fid, kanata_wait(current[k]));
+                    waiting[k] = true;
+                }
+                continue;
+            }
+            if (stage != current[k] || waiting[k])
+            {
+                const char *name = kanata_stage(stage);
+                char letter[2] = { stage, 0 };
+                fprintf(out, "S\t%" PRIu64 "\t0\t%s\n", fid, name ? name : letter);
+            }
+            waiting[k] = false;
+            current[k] = stage;
+            const ChartRow *row = &chart_rows[k];
+            if (stage == 'R' && row->id == id)
+            {
+                for (int w = 0; w < row->waits; ++w)
+                {
+                    uint64_t producer = file_id[row->waits_on[w] % CHART_IDS];
+                    if (producer && producer != UINT64_MAX)
+                    {
+                        fprintf(out, "W\t%" PRIu64 "\t%" PRIu64 "\t0\n", fid, producer - 1);
+                    }
+                }
+            }
+            if (stage == 'C')
+            {
+                retire_now = id; // retired next cycle
+            }
+            if (row->id == id && row->note[0] && stage == 'C')
+            {
+                fprintf(out, "L\t%" PRIu64 "\t1\t%s\n", fid, row->note);
+            }
+        }
+    }
+    if (retire_now)
+    {
+        fprintf(out, "C\t1\nR\t%" PRIu64 "\t%" PRIu64 "\t0\n", file_id[retire_now % CHART_IDS] - 1, retired);
+    }
+    fclose(out);
+    return 1;
+}
