@@ -1086,7 +1086,7 @@ cpu_show(const CPU *cpu, const char *name)
 }
 
 // pipeline history: what each instruction did in each cycle, for Export
-enum { CHART_CYCLES = 4096, CHART_CELLS = 24, CHART_IDS = 4096 };
+enum { CHART_CYCLES = 65536, CHART_CELLS = 24, CHART_IDS = 65536 };
 
 typedef struct ChartCell
 {
