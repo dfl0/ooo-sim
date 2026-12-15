@@ -263,7 +263,9 @@ cpu_pipeline(const CPU *cpu)
         }
         if (bus->dest_phys == NONE && bus->dest_cc == NONE)
         {
-            printf("%s#%" PRIu64 " executes", printed ? ", " : "", bus->id);
+            const char *action = bus->id != events->resolved_branch_id ? "executes"
+                               : events->branch_taken ? "branch taken" : "branch not taken";
+            printf("%s#%" PRIu64 " %s", printed ? ", " : "", bus->id, action);
             printed = 1;
             continue;
         }
@@ -297,10 +299,10 @@ cpu_pipeline(const CPU *cpu)
                events->decoded_id);
         printed = 1;
     }
-    if (events->fetched_id)
+    if (events->fetched.valid)
     {
         printf("%s#%" PRIu64 " fetches", events->decoded_id || printed ? ", " : "",
-               events->fetched_id);
+               events->fetched.id);
         printed = 1;
     }
     if (events->stopped_fetch)
@@ -422,7 +424,7 @@ cpu_pipeline(const CPU *cpu)
     print_instruction(&state->dispatch);
     print_instruction(&state->decode);
     puts("\nBoxes: next-cycle occupants; events/BUS: traffic during the completed cycle.");
-    puts("BUS T=tag, D=data; RS R=ready, W=waiting; -=empty; n/a=unimplemented.");
+    puts("BUS T=result queued, D=data delivered; RS R=ready, W=waiting; -=empty.");
 }
 
 static void
@@ -630,6 +632,111 @@ show_lsq(const CPUState *state)
     {
         printf(" idle\n");
     }
+}
+
+static void
+show_stage(const char *stage, uint64_t id, int pc, const Instruction *ins)
+{
+    printf("  %-20s ", stage);
+    if (ins == NULL)
+    {
+        puts("-");
+        return;
+    }
+    char instruction[160];
+    format_instruction(instruction, sizeof(instruction), ins);
+    printf("#%" PRIu64 "  PC=%d  %s\n", id, pc, instruction);
+}
+
+static void
+show_fetch_prediction(const FrontendEvents *events)
+{
+    const Uop *fetched = &events->fetched;
+    if (!fetched->valid)
+    {
+        return;
+    }
+    int opcode = fetched->instruction.opcode;
+    if (isa_is_cond_branch(opcode))
+    {
+        const BtbEntry *entry = &events->fetched_btb;
+        printf("Fetch prediction #%" PRIu64 ": BTB ", fetched->id);
+        if (entry->valid)
+        {
+            printf("hit [%d], target=%d, counter=%d%d; ",
+                   events->fetched_btb_slot, entry->target, entry->counter >> 1, entry->counter & 1);
+        }
+        else
+        {
+            printf("miss; ");
+        }
+        printf("predict %s -> PC=%d\n", entry->valid && entry->counter >= 2 ? "taken" : "not taken",
+               fetched->pred_next_pc);
+    }
+    else if (opcode == OPCODE_RET)
+    {
+        printf("Fetch prediction #%" PRIu64 ": RAS ", fetched->id);
+        if (fetched->pred_next_pc == NONE)
+        {
+            puts("empty; fetch waits for the return target");
+        }
+        else
+        {
+            printf("pop -> PC=%d (%d entries left at fetch)\n",
+                   fetched->pred_next_pc, fetched->ras.count);
+        }
+    }
+    else if (opcode == OPCODE_JUMP || opcode == OPCODE_JALR)
+    {
+        printf("Fetch prediction #%" PRIu64 ": no target prediction; fall through -> PC=%d\n",
+               fetched->id, fetched->pred_next_pc);
+    }
+}
+
+void
+cpu_pipeline_detail(const CPU *cpu)
+{
+    cpu_pipeline(cpu);
+    const CPUState *state = &cpu->current;
+    const FrontendEvents *events = &cpu->last_events;
+    const Uop *fetched = &events->fetched;
+    bool squashed = fetched->valid && !in_stage(&state->decode, fetched->id);
+    puts("\nDetailed trace:");
+    show_stage(squashed ? "Fetch (squashed)" : "Fetch this cycle",
+               fetched->id, fetched->pc, fetched->valid ? &fetched->instruction : NULL);
+    puts("Stage occupants at end of cycle:");
+    const struct { const char *name; const Uop *uop; } stages[] = {
+        {"Decode / Rename 1", &state->decode},
+        {"Rename 2 / Dispatch", &state->dispatch},
+        {"Int FU", &state->fu_int},
+        {"MUL M1", &state->fu_mul[0]},
+        {"MUL M2", &state->fu_mul[1]},
+        {"Address generation", &state->fu_lsu},
+        {"Branch FU", &state->fu_br}
+    };
+    for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i)
+    {
+        const Uop *uop = stages[i].uop;
+        show_stage(stages[i].name, uop->id, uop->pc, uop->valid ? &uop->instruction : NULL);
+    }
+    const LsqEntry *mem = &state->mem_op;
+    const ROBEntry *entry = mem->valid ? &state->rob.entry[mem->rob_index] : NULL;
+    show_stage("Memory access", mem->id, entry ? entry->pc : 0,
+               entry ? &entry->instruction : NULL);
+
+    show_fetch_prediction(events);
+    if (state->redirect.valid && state->redirect.push_ras != NONE)
+    {
+        printf("RAS push: %d\n", state->redirect.push_ras);
+    }
+    show_btb(state);
+    show_ras(&state->ras);
+    if (state->lsq.count || mem->valid)
+    {
+        show_lsq(state);
+    }
+    show_rat(state);
+    show_regs(state);
 }
 
 static void

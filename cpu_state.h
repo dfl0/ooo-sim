@@ -279,9 +279,13 @@ typedef struct CPUState
 typedef struct FrontendEvents
 {
     uint64_t committed_id;
+    uint64_t resolved_branch_id;
+    bool branch_taken;
     uint64_t issued_id[NUM_FUS];
     Bus writeback[NUM_BUSES];
-    uint64_t fetched_id;
+    Uop fetched;
+    int fetched_btb_slot;
+    BtbEntry fetched_btb;
     uint64_t decoded_id;
     uint64_t dispatched_id;
     bool renamed;

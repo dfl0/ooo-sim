@@ -297,14 +297,14 @@ valid_target(const CPU *cpu, int64_t target)
     return target >= CODE_BASE && target <= code_end && target % 4 == 0;
 }
 
-static void
+static bool
 cpu_resolve_branch(CPU *cpu)
 {
     Uop br_uop = with_operands(&cpu->current, &cpu->current.fu_br);
     const Uop *uop = &br_uop;
     if (!uop->valid)
     {
-        return;
+        return false;
     }
     CPUState *next = &cpu->next;
     int opcode = uop->instruction.opcode;
@@ -335,7 +335,7 @@ cpu_resolve_branch(CPU *cpu)
     // jumps and calls always flush
     if (target == uop->pred_next_pc && opcode != OPCODE_JUMP && opcode != OPCODE_JALR)
     {
-        return;
+        return taken;
     }
     if (!valid_target(cpu, target))
     {
@@ -348,6 +348,7 @@ cpu_resolve_branch(CPU *cpu)
         .checkpoint = uop->checkpoint,
         .push_ras = opcode == OPCODE_JALR ? uop->pc + 4 : NONE
     };
+    return taken;
 }
 
 static void
@@ -826,12 +827,13 @@ cpu_step(CPU *cpu)
         cpu->next = cpu->current;
         return -1;
     }
+    bool branch_was_taken = false;
     if (!cpu->next.halted)
     {
         cpu_deliver_results(cpu);
         cpu_select_and_issue(cpu);
         cpu_execute(cpu);
-        cpu_resolve_branch(cpu);
+        branch_was_taken = cpu_resolve_branch(cpu);
         cpu_generate_address(cpu);
         cpu_access_memory(cpu);
         cpu_dispatch(cpu);
@@ -859,6 +861,11 @@ cpu_step(CPU *cpu)
         events->issued_id[FU_LSU] = next->fu_lsu.valid ? next->fu_lsu.id : 0;
         events->issued_id[FU_BR] = next->fu_br.valid ? next->fu_br.id : 0;
         memcpy(events->writeback, current->bus, sizeof(events->writeback));
+        if (current->fu_br.valid && isa_is_cond_branch(current->fu_br.instruction.opcode))
+        {
+            events->resolved_branch_id = current->fu_br.id;
+            events->branch_taken = branch_was_taken;
+        }
     }
     if (next->rob.tail != current->rob.tail)
     {
@@ -879,7 +886,16 @@ cpu_step(CPU *cpu)
     }
     if (next->next_instruction_id != current->next_instruction_id)
     {
-        events->fetched_id = next->decode.id;
+        events->fetched = next->decode;
+        if (isa_is_cond_branch(events->fetched.instruction.opcode))
+        {
+            int slot = btb_find(current->btb, events->fetched.pc);
+            if (slot != NONE)
+            {
+                events->fetched_btb_slot = slot;
+                events->fetched_btb = current->btb[slot];
+            }
+        }
     }
     events->stopped_fetch = events->decoded_id
                             && current->decode.instruction.opcode == OPCODE_HALT;
@@ -890,14 +906,23 @@ cpu_step(CPU *cpu)
     return cpu->current.halted ? 1 : 0;
 }
 
+typedef enum TraceMode { TRACE_OFF, TRACE_COMPACT, TRACE_DETAIL } TraceMode;
+
 static int
-step_with_trace(CPU *cpu, int trace_enabled)
+step_with_trace(CPU *cpu, TraceMode trace)
 {
     int previous_clock = cpu->current.clock;
     int result = cpu_step(cpu);
-    if (trace_enabled && cpu->current.clock != previous_clock)
+    if (cpu->current.clock != previous_clock)
     {
-        cpu_pipeline(cpu);
+        if (trace == TRACE_DETAIL)
+        {
+            cpu_pipeline_detail(cpu);
+        }
+        else if (trace == TRACE_COMPACT)
+        {
+            cpu_pipeline(cpu);
+        }
     }
     return result;
 }
@@ -921,11 +946,11 @@ void
 cpu_run(CPU *cpu)
 {
     char line[256];
-    int trace_enabled = 0;
+    TraceMode trace = TRACE_OFF;
 
     puts("Commands: Initialize, SetMem <file>, ShowMem <address>,");
     puts("Simulate <cycles>, Single_step (or Enter), Display, q/Q");
-    puts("Pipeline, Trace on/off (initially off), Show <name>");
+    puts("Pipeline [detail], Trace on/detailed/off (initially off), Show <name>");
     puts("Show names: occupancy, free, rat, regs, lsq, btb, ras, bis");
 
     for (;;)
@@ -951,7 +976,7 @@ cpu_run(CPU *cpu)
         int count = sscanf(line, "%31s %127s %1s", command, argument, extra);
         if (count <= 0)
         {
-            step_with_trace(cpu, trace_enabled);
+            step_with_trace(cpu, trace);
         }
         else if (count == 1 && (strcmp(command, "q") == 0 || strcmp(command, "Q") == 0))
         {
@@ -969,6 +994,10 @@ cpu_run(CPU *cpu)
         {
             cpu_pipeline(cpu);
         }
+        else if (count == 2 && strcmp(command, "Pipeline") == 0 && strcmp(argument, "detail") == 0)
+        {
+            cpu_pipeline_detail(cpu);
+        }
         else if (count == 2 && strcmp(command, "Show") == 0)
         {
             cpu_show(cpu, argument);
@@ -977,17 +1006,22 @@ cpu_run(CPU *cpu)
         {
             if (strcmp(argument, "on") == 0 || strcmp(argument, "off") == 0)
             {
-                trace_enabled = strcmp(argument, "on") == 0;
-                printf("Trace %s.\n", trace_enabled ? "on" : "off");
+                trace = strcmp(argument, "on") == 0 ? TRACE_COMPACT : TRACE_OFF;
+                printf("Trace %s.\n", argument);
+            }
+            else if (strcmp(argument, "detail") == 0)
+            {
+                trace = TRACE_DETAIL;
+                printf("Trace %s.\n", argument);
             }
             else
             {
-                puts("Use Trace on or Trace off.");
+                puts("Use Trace on, Trace detailed, or Trace off.");
             }
         }
         else if (count == 1 && strcmp(command, "Single_step") == 0)
         {
-            step_with_trace(cpu, trace_enabled);
+            step_with_trace(cpu, trace);
         }
         else if (count == 2 && strcmp(command, "SetMem") == 0)
         {
@@ -1011,13 +1045,20 @@ cpu_run(CPU *cpu)
                 puts("Invalid cycle count.");
                 continue;
             }
+            int start = cpu->current.clock;
+            int result = 0;
             for (int i = 0; i < cycles; ++i)
             {
-                if (step_with_trace(cpu, trace_enabled) != 0)
+                result = step_with_trace(cpu, trace);
+                if (result != 0)
                 {
                     break;
                 }
             }
+            int elapsed = cpu->current.clock - start;
+            const char *status = cpu->current.halted ? " (halted)" : result < 0 ? " (error)" : "";
+            printf("Advanced %d cycle%s; total %d%s.\n",
+                   elapsed, elapsed == 1 ? "" : "s", cpu->current.clock, status);
         }
         else
         {

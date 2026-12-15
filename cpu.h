@@ -8,6 +8,7 @@ void cpu_reset(CPU *cpu);
 void cpu_stop(CPU *cpu);
 void cpu_display(const CPU *cpu);
 void cpu_pipeline(const CPU *cpu);
+void cpu_pipeline_detail(const CPU *cpu);
 void cpu_show(const CPU *cpu, const char *name);
 const char *cpu_dispatch_block_reason(const CPU *cpu);
 void cpu_set_mem(CPU *cpu, const char *filename);
