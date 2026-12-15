@@ -1,0 +1,8 @@
+MOVC R1, #4
+MOVC R2, #0
+ADDL R2, R2, #2
+SUBL R1, R1, #1
+BNZ #-8
+MOVC R0, #0
+STORE R2, R0, #0
+HALT
